@@ -13,7 +13,7 @@ def assemble_plan(export, module_spec):
             by_evidence.setdefault(identity, []).append(spec.block_id)
     tasks, selections = [], []
     for block in ordered_blocks(export):
-        key = f"{block.block_id}_{block.block_label}"
+        key = block.block_id
         data = metadata[key]
         evidence = {evidence_id(ref) for o in data['task_contract']['obligations'] for ref in o['source_refs']}
         # Declarations support module interface and storage. Their evidence is

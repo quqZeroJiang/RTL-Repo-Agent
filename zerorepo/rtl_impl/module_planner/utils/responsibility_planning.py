@@ -361,11 +361,11 @@ def task_metadata(export):
                     continue
                 if a.model_dump() not in accesses:
                     accesses.append(a.model_dump())
-        result[f"{block.block_id}_{block.block_label}"] = {
+        result[block.block_id] = {
             "responsibility_ids": sorted({o.parent_responsibility_id for o in obligations}),
             "obligation_ids": [o.obligation_id for o in primary],
             "supporting_obligation_ids": [o.obligation_id for o in support],
-            "depends_on_task_ids": [f"{d}_{next(b.block_label for b in export.structural_blocks if b.block_id == d)}" for d in block.depends_on],
+            "depends_on_task_ids": list(block.depends_on),
             "constraint_refs": sorted({c for o in obligations for c in o.constraint_refs}),
             "task_contract": {"state_accesses": accesses,
                 "state_objects": [s.model_dump() for s in export.state_objects

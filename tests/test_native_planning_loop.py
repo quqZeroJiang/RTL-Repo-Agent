@@ -75,8 +75,10 @@ def test_stage4_uses_no_model_and_tasks_are_exact(planned):
         export = ModuleSkeletonExport.model_validate_json((runner.output_root / record.export_file).read_text())
         plan = json.loads((runner.output_root / plan_record.plan_file).read_text())
         metadata = task_metadata(export)
-        for task, block in zip(plan['subtasks'], [next(b for b in export.structural_blocks if key == b.block_id+'_'+b.block_label) for key in metadata]):
+        assert [task['id'] for task in plan['subtasks']] == [block.block_id for block in export.structural_blocks]
+        for task, block in zip(plan['subtasks'], [next(b for b in export.structural_blocks if key == b.block_id) for key in metadata]):
             assert task['description'] == block.purpose and task['constraints'] == []
+            assert task['depends_on_task_ids'] == block.depends_on
             assert all(task[key] == value for key, value in metadata[task['id']].items())
 
 
@@ -381,9 +383,9 @@ def test_state_contracts_are_program_inherited_and_support_roles_are_limited(pla
     metadata=task_metadata(export)
     primary=next(t for t in metadata.values() if 'OB_COMMIT' in t['obligation_ids'])
     assert primary['task_contract']['state_objects'][0]['owner_responsibility_id']==obligation.parent_responsibility_id
-    declaration=metadata['B1_decl_state_and_keys']['task_contract']
+    declaration=metadata['B1']['task_contract']
     assert declaration['support_only'] and declaration['state_accesses']==[] and declaration['state_objects']
-    support=next(t for key,t in metadata.items() if key.startswith('B5_'))['task_contract']
+    support=metadata['B5']['task_contract']
     assert support['state_accesses']==[{'state_id':export.state_objects[0].state_id,'role':'compute_next'}]
 
 

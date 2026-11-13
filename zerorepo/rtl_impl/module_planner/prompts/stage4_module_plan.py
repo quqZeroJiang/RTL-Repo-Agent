@@ -28,7 +28,7 @@ Use this schema:
   "module": "<module_name>",
   "subtasks": [
     {
-      "id": "<block_id>_<block_label>",
+      "id": "<exact block_id>",
       "target": "<exact skeleton block placeholder>",
       "description": "<one or two sentences describing what code should be generated for this block>",
       "spec_refs": ["Sxxx", "Syyy"],

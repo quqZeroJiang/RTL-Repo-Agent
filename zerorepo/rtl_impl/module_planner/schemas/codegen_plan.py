@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any, List, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -21,6 +22,12 @@ class ModulePlanSubtask(BaseModel):
     constraints: List[str] = Field(default_factory=list, max_length=3)
     timing_obligation_ids: List[str] = Field(default_factory=list)
     logical_value_tags: List[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_marker_identity(self) -> "ModulePlanSubtask":
+        if re.search(r"[\s:]", self.id):
+            raise ValueError("subtask id must not contain whitespace or colon")
+        return self
 
 
 class ModulePlanArtifact(BaseModel):
