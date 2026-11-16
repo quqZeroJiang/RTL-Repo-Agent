@@ -104,6 +104,7 @@ class ModuleCodegenRecord(BaseModel):
     error: str = ""
     workspace_file: str = ""
     completed_subtasks: List[str] = Field(default_factory=list)
+    failed_subtasks: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def validate_completion(self):

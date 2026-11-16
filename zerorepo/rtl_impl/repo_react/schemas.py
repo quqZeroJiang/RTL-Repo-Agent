@@ -156,6 +156,7 @@ class DebugContextRouterInput(BaseModel):
 
 
 class RepoReActInput(BaseModel):
+    diagnosis_policy: Literal["free", "kg_guided"] = "free"
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     module_name: str = Field(description="Planner logical module name used for artifacts, specs, and KG queries.")

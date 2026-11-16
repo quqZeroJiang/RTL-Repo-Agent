@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 
 from zerorepo.config.checkpoint_config import create_default_manager
+from zerorepo.config.environment import expand_environment
 from zerorepo.utils.logs import redirect_standard_streams, setup_logger
 
 
@@ -138,6 +139,10 @@ Supported LLM Models:
         help="Path to LLM configuration file (YAML/JSON). "
              "Overrides the 'llm' section in the main config file."
     )
+    parser.add_argument(
+        "--rtl-output-dir", type=str, default=None,
+        help="Exact case output directory for one rtl_planner task (no project-name suffix).",
+    )
     
     parser.add_argument(
         "--version", "-v",
@@ -148,6 +153,8 @@ Supported LLM Models:
     args = parser.parse_args()
     if args.rtl_stop_after and args.phase != "rtl_planner":
         parser.error("--plan and --generate require --phase rtl_planner")
+    if args.rtl_output_dir and (args.phase != "rtl_planner" or not args.rtl_spec):
+        parser.error("--rtl-output-dir requires --phase rtl_planner and one --rtl-spec")
     return args
 
 
@@ -244,11 +251,18 @@ def _run_rtl_planner_case(runner, task_input, args, logger, project_name):
             f"{record.module}: {record.error}"
             for record in result.module_files if record.status != "completed"
         )
-        raise RuntimeError(f"RTL module planner incomplete; checkpoints retained for resume: {failures}")
+        logger.warning("RTL generation finished with unresolved modules; checkpoints retained for resume: %s", failures)
     label = "generation" if target == "generate" else "full pipeline"
-    logger.info("✅ RTL %s completed for %s", label, project_name)
+    logger.info("RTL %s finished for %s (status=%s)", label, project_name, result.status)
     logger.info("  - final RTL: %s", layout.rtl)
     logger.info("  - generation report: %s", layout.artifact("stage6_merge.json"))
+    logger.info("  - contract checks: %s", layout.contract_summary())
+    try:
+        contract_result = json.loads(layout.contract_summary().read_text())
+        logger.info("  - contract verification: %s (finite checks; coverage is recorded separately)",
+                    contract_result.get("verification_status", "incomplete"))
+    except (OSError, ValueError):
+        logger.warning("  - contract verification report is unavailable")
     pending = [record.module for record in result.debug_files if record.status in {"fail", "error"}]
     if pending:
         logger.warning("  - modules awaiting syntax repair: %s", ", ".join(pending))
@@ -274,7 +288,7 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
             # Load config to get LLM settings
             import yaml
             with open(config_path, 'r', encoding='utf-8') as f:
-                config = yaml.safe_load(f)
+                config = expand_environment(yaml.safe_load(f))
             llm_config_dict = config.get('llm', {})
 
             # Import RTL specific modules
@@ -300,7 +314,9 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                 dataset_dir = DEFAULT_RTL_DATASET_DIR
                 project_name = None
 
-            reader = RTLSpecReader(dataset_dir=dataset_dir)
+            explicit_output = getattr(args, "rtl_output_dir", None)
+            reader_options = {"output_dir": Path(explicit_output).resolve().parent} if explicit_output else {}
+            reader = RTLSpecReader(dataset_dir=dataset_dir, **reader_options)
 
             if spec_dir_input is not None:
                 from zerorepo.rtl_spec_reader import RTLProjectSpec
@@ -325,6 +341,11 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                 if not specs:
                     logger.warning(f"No spec files found in {dataset_dir}")
                     return True
+
+            if explicit_output:
+                if len(specs) != 1:
+                    raise ValueError("--rtl-output-dir requires exactly one resolved task")
+                specs[0].output_dir = Path(explicit_output).resolve()
 
             logger.info(f"Found {len(specs)} project(s) to process")
 
@@ -463,6 +484,7 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                         llm_config=planner_llm_config,
                         request_policy=(config.get("rtl_module_planner", {}) or {}).get("request_policy"),
                         execution_policy=(config.get("rtl_module_planner", {}) or {}).get("execution_policy"),
+                        generation_contracts=(config.get("rtl_module_planner", {}) or {}).get("generation_contracts"),
                         retrieval_limits=(config.get("rtl_module_planner", {}) or {}).get("retrieval_limits"),
                         debug_config=RtlDebugConfig.from_mapping(
                             config.get("rtl_debug", {}) or {},

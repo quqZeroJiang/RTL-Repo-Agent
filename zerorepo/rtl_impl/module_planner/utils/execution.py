@@ -287,6 +287,21 @@ class RequestExecutor:
         input_chars = sum(len(str(m.get("content", ""))) for m in inputs.get("messages", []))
         if "messages" not in inputs:
             input_chars = len(inputs.get("system_prompt", "")) + len(inputs.get("user_prompt", ""))
+        wire_sections = {}
+        marker = "Complete input sections, evidence and shared values:\n"
+        wire_prompt = inputs.get("user_prompt", "")
+        if not wire_prompt:
+            wire_prompt = next((m.get("content", "") for m in reversed(inputs.get("messages", []))
+                if m.get("role") == "user" and isinstance(m.get("content"), str)
+                and marker in m["content"]), "")
+        if marker in wire_prompt:
+            try:
+                projected, _ = json.JSONDecoder().raw_decode(wire_prompt.split(marker, 1)[1])
+                wire_sections = {k: len(json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+                                 for k, v in projected.get("inputs", {}).items()}
+                wire_sections["shared_values"] = len(json.dumps(projected.get("shared_values", {}), ensure_ascii=False, separators=(",", ":")))
+            except (ValueError, TypeError, AttributeError):
+                pass
         base = {"request_id": request_id, "stage": options.stage, "module": options.module,
                 "operation": node.state.operation if node else options.operation,
                 "model": self.model.get("model"), "provider": self.model.get("provider"),
@@ -294,7 +309,7 @@ class RequestExecutor:
                 "is_repair": bool(node and (node.state.candidate is not None or node.state.issues or node.state.feedback)),
                 "full_object_regeneration": bool(node and node.state.targets.get("full")
                     and (node.state.candidate is not None or node.state.issues or node.state.feedback)),
-                "input_chars": input_chars,
+                "input_chars": input_chars, "wire_context_section_chars": wire_sections,
                 "prompt_component_chars": node.state.prompt_budget.get("components", {}) if node else {},
                 "context_section_chars": node.state.prompt_budget.get("context_sections", {}) if node else {}}
         snapshots = []

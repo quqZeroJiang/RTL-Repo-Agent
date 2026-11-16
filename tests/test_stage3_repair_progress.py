@@ -1,5 +1,6 @@
 """Do not hide dependent errors or discard valid progress after fixing a parent."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import copy
 import json
@@ -157,7 +158,7 @@ def test_resume_revalidates_saved_patch_then_requests_only_remaining_error(plann
         Stage3Agent(setup_client(root, task, old_backend, False))._invoke_local_repair(
             prompt="same original generation", images=[], adapter=old_adapter, max_attempts=2)
     checkpoint = next((root / "plan/state/execution").glob("*.json"))
-    assert json.loads(checkpoint.read_text())["candidate"] == broken
+    assert read_artifact(checkpoint)["candidate"] == broken
     backend = QueueBackend([patches({target: {**fixed_parent, "behavior_kind": "integration"}})])
     result = Stage3Agent(setup_client(root, task, backend, True))._invoke_local_repair(
         prompt="same original generation", images=[], adapter=factory())
@@ -170,7 +171,7 @@ def test_resume_revalidates_saved_patch_then_requests_only_remaining_error(plann
     assert inputs["targets"][target]["original"]["parent_responsibility_id"] == fixed_parent["parent_responsibility_id"]
     records = [json.loads(line) for line in (root / "plan/state/request_usage.jsonl").read_text().splitlines()]
     assert any(r.get("operation", "").endswith(".saved_patch") for r in records)
-    state = json.loads(checkpoint.read_text())
+    state = read_artifact(checkpoint)
     assert state["status"] == "completed" and state["api_attempts"] == 3
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from zerorepo.rtl_impl.artifact_layout import artifact_dir
+from zerorepo.rtl_impl.debug_agent.investigation import HYPOTHESIS_FIELDS, PROBE_FIELDS
 
 import asyncio
 import json
@@ -115,9 +116,13 @@ class DebugContextRouter:
         "query_rtl_kg",
         "read_module_semantics",
         "trace_signal_cause",
+        "get_signal_investigation",
+        "record_debug_hypothesis",
         "read_long_term_memory",
         "list_vcd_signals",
         "probe_vcd",
+        "read_wave_observation",
+        "read_debug_evidence",
         "run_check",
     }
 
@@ -297,7 +302,7 @@ class DebugContextRouter:
                 if rows:
                     parts.append(
                         f"[VCD t={timing.time} ({t0}-{t1})]: "
-                        f"{len(rows)} change events for {', '.join(request.focus_signals[:3])}"
+                        f"{result.get('summary_basis', {}).get('returned_row_count', len(rows))} returned waveform rows for {', '.join(request.focus_signals[:3])}"
                     )
             except Exception:
                 pass
@@ -1351,11 +1356,22 @@ class DebugContextRouter:
             ),
         )
         toolkit.register_tool_function(
+            self.record_debug_hypothesis,
+            json_schema=_tool_schema("record_debug_hypothesis", "Record an optional revision-bound hypothesis and cite observations; agent assessments are interpretations.",
+                                     HYPOTHESIS_FIELDS, ["investigation_id"]),
+        )
+        toolkit.register_tool_function(
+            self.get_signal_investigation,
+            json_schema=_tool_schema("get_signal_investigation", "Read revision-bound investigation paths and candidates.",
+                {"investigation_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+                ["investigation_id"]),
+        )
+        toolkit.register_tool_function(
             self.trace_signal_cause,
             json_schema=_tool_schema(
                 "trace_signal_cause",
                 (
-                    "Trace one module-local signal hop with RTL, VCD, KG drivers, and Instance/Port boundaries. "
+                    "Trace a signal in step or bounded cone mode with exact instance, RTL, VCD and KG boundaries. "
                     "Use recommended_next_call for the preferred exact next one-hop trace. Read-only."
                 ),
                 {
@@ -1364,6 +1380,12 @@ class DebugContextRouter:
                     "time": {"type": ["integer", "null"]},
                     "expected_value": {"type": ["string", "null"]},
                     "max_candidates": {"type": "integer"},
+                    "hierarchy_path": {"type": ["string", "null"]},
+                    "bit_range": {"type": ["array", "null"], "items": {"type": "integer"}},
+                    "mode": {"type": "string", "enum": ["step", "cone"]},
+                    "max_depth": {"type": "integer"}, "max_nodes": {"type": "integer"},
+                    "sampling_mode": {"type": "string", "enum": ["auto", "stable", "edge_active"]},
+                    "investigation_id": {"type": ["string", "null"]},
                 },
                 ["module_name", "signal_name"],
             ),
@@ -1389,10 +1411,19 @@ class DebugContextRouter:
                     "edge": {"type": ["string", "null"]},
                     "mode": {"type": "string"},
                     "max_rows": {"type": "integer"},
+                    **PROBE_FIELDS,
                 },
                 ["signals"],
             ),
         )
+        toolkit.register_tool_function(self.read_wave_observation, json_schema=_tool_schema(
+            "read_wave_observation", "Read raw waveform query rows for the current revision.",
+            {"observation_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+            ["observation_id"]))
+        toolkit.register_tool_function(self.read_debug_evidence, json_schema=_tool_schema(
+            "read_debug_evidence", "Read complete JSON pages for summarized verification/KG evidence.",
+            {"evidence_id": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}},
+            ["evidence_id"]))
         toolkit.register_tool_function(
             self.run_check,
             json_schema=_tool_schema(
@@ -1409,9 +1440,11 @@ class DebugContextRouter:
         )
 
     def _readonly_tool_response(self, name: str, payload: dict[str, Any]) -> ToolResponse:
+        if name in {"query_rtl_kg", "run_check"} and hasattr(self.tools, "compact_debug_result"):
+            payload = self.tools.compact_debug_result(payload, name)
         status = str(payload.get("status", "ok") or "ok")
         counts_for_budget = status in {"ok", "static_only", "stable_values_match_but_tb_edge_mismatch", "no_divergence"}
-        if counts_for_budget and self._tool_calls >= self.max_tool_calls:
+        if counts_for_budget and self._tool_calls >= self.max_tool_calls and self.state.input.diagnosis_policy != 'kg_guided':
             payload = {
                 "status": "router_readonly_budget_exhausted",
                 "tool_name": name,
@@ -1443,7 +1476,7 @@ class DebugContextRouter:
             "tool_budget": {
                 "used": self._tool_calls,
                 "limit": self.max_tool_calls,
-                "exhausted": self._tool_calls >= self.max_tool_calls,
+                "exhausted": self._tool_calls >= self.max_tool_calls and self.state.input.diagnosis_policy != 'kg_guided',
             },
         }
         text = json.dumps(response, indent=2, ensure_ascii=False)
@@ -1453,7 +1486,12 @@ class DebugContextRouter:
         if not isinstance(payload, dict):
             return {"value": _clip(str(payload), max_chars=max_chars)}
         status = payload.get("status", "ok")
+        if name in {"read_wave_observation", "read_debug_evidence"}:
+            return dict(payload)  # Explicit pages must remain complete and reassemblable.
         visible: dict[str, Any] = {"status": status}
+        for key in ("evidence_id", "evidence_revision", "detail", "omitted", "raw_characters", "expand_hint"):
+            if key in payload:
+                visible[key] = payload[key]
         for key in ("kind", "mode", "path", "artifact_name", "start", "end", "pattern", "scope", "query_type", "source", "error"):
             if key in payload and payload.get(key) not in (None, "", [], {}):
                 visible[key] = payload.get(key)
@@ -1472,6 +1510,9 @@ class DebugContextRouter:
                 "semantic_invariants",
                 "editable_rtl_blocks",
                 "block_alignment",
+                "structure_comparison",
+                "implementation_associations",
+                "association_scope",
                 "neighbors",
                 "provenance",
                 "focus_applied",
@@ -1482,6 +1523,8 @@ class DebugContextRouter:
                     visible[key] = self._clip_json(payload.get(key), max_chars=max_chars)
         elif name == "trace_signal_cause":
             for key in (
+                "hierarchy_path", "hierarchy_candidates", "investigation_id", "revision",
+                "missing_evidence", "recommended_probes", "nodes", "edges",
                 "module",
                 "signal",
                 "resolved_vcd_path",
@@ -1505,6 +1548,12 @@ class DebugContextRouter:
             ):
                 if key in payload and payload.get(key) not in (None, "", [], {}):
                     visible[key] = self._clip_json(payload.get(key), max_chars=max_chars)
+        elif name == 'get_signal_investigation':
+            for key in ('investigation_id', 'revision', 'stale', 'totals', 'nodes', 'edges', 'candidates', 'frontier', 'agent_hypotheses', 'observations', 'progress'):
+                if key in payload:
+                    visible[key] = self._clip_json(payload[key], max_chars=max_chars)
+        elif name == 'record_debug_hypothesis':
+            visible['hypothesis'] = self._clip_json(payload.get('hypothesis'), max_chars=max_chars)
         elif name == "retrieve_spec_block":
             matches = payload.get("matches")
             if isinstance(matches, list):
@@ -1525,8 +1574,11 @@ class DebugContextRouter:
         elif name == "probe_vcd":
             rows = payload.get("rows")
             if isinstance(rows, list):
-                visible["rows"] = self._clip_json(rows, max_chars=max_chars)
-            for key in ("signals", "time", "time_range", "mode"):
+                visible["rows"] = rows  # Never cut a signal value or a table row mid-page.
+            for key in ("signals", "time", "time_range", "mode", "observation_id", "evidence_revision", "signal_summary",
+                        "summary_basis", "summary_truncated", "cache_hit", "association_warnings", "guidance", "investigation",
+                        "request", "purpose", "detail", "hypothesis_linked", "truncated", "expand_hint",
+                        "columns", "row_encoding", "timescale", "time_unit", "row_count", "displayed_row_count", "omitted_row_count"):
                 if key in payload:
                     visible[key] = payload.get(key)
         elif name == "run_check":
@@ -1537,6 +1589,7 @@ class DebugContextRouter:
                 "first_fail_time",
                 "first_divergence",
                 "trace_summary",
+                "investigation",
                 "sim_output_excerpt",
                 "output_excerpt",
             ):
@@ -1562,8 +1615,10 @@ class DebugContextRouter:
     def _kind_for_tool(self, name: str, payload: dict[str, Any]) -> str:
         if name in {"read_spec", "retrieve_spec_block", "read_module_semantics"}:
             return "spec"
-        if name in {"list_vcd_signals", "probe_vcd", "run_check", "trace_signal_cause"}:
+        if name in {"list_vcd_signals", "probe_vcd", "read_wave_observation", "run_check", "trace_signal_cause"}:
             return "trace"
+        if name == "read_debug_evidence":
+            return "context"
         if name == "read_memory":
             return "memory"
         return str(payload.get("kind") or "context")
@@ -1633,6 +1688,16 @@ class DebugContextRouter:
         )
         return self._readonly_tool_response("read_module_semantics", result)
 
+    def record_debug_hypothesis(self, investigation_id: str, statement: str = "", target_node_ids=None,
+                                predicted_observation: str = "", observation_ids=None,
+                                assessment: str = "proposed", hypothesis_id=None) -> ToolResponse:
+        return self._readonly_tool_response("record_debug_hypothesis", self.tools.record_debug_hypothesis(
+            investigation_id, statement, target_node_ids, predicted_observation, observation_ids, assessment, hypothesis_id))
+
+    def get_signal_investigation(self, investigation_id: str, offset: int = 0, limit: int = 100) -> ToolResponse:
+        return self._readonly_tool_response("get_signal_investigation",
+            self.tools.get_signal_investigation(investigation_id, offset, limit))
+
     def trace_signal_cause(
         self,
         module_name: str,
@@ -1640,6 +1705,10 @@ class DebugContextRouter:
         time: int | None = None,
         expected_value: str | None = None,
         max_candidates: int = 5,
+        *,
+        hierarchy_path: str | None = None, bit_range: list[int] | None = None,
+        mode: str = "step", max_depth: int = 3, max_nodes: int = 100,
+        sampling_mode: str = "auto", investigation_id: str | None = None,
     ) -> ToolResponse:
         result = self.tools.trace_signal_cause(
             module_name,
@@ -1647,6 +1716,9 @@ class DebugContextRouter:
             time,
             expected_value,
             max_candidates,
+            hierarchy_path=hierarchy_path, bit_range=bit_range, mode=mode,
+            max_depth=max_depth, max_nodes=max_nodes, sampling_mode=sampling_mode,
+            investigation_id=investigation_id,
         )
         return self._readonly_tool_response("trace_signal_cause", result)
 
@@ -1671,6 +1743,8 @@ class DebugContextRouter:
         edge: str | None = None,
         mode: str = "sample",
         max_rows: int = 80,
+        *, investigation_id: str | None = None, hypothesis_id: str | None = None,
+        purpose: str = "", detail: str = "auto",
     ) -> ToolResponse:
         if self._vcd_unavailable:
             return self._readonly_tool_response(
@@ -1685,8 +1759,15 @@ class DebugContextRouter:
                     "suggested_tools": ["trace_signal_cause", "read_module_semantics", "read_context", "query_rtl_kg", "run_check"],
                 },
             )
-        result = self.tools.probe_vcd(signals, time, time_range, edge, mode, max_rows)
+        result = self.tools.probe_vcd(signals, time, time_range, edge, mode, max_rows,
+            investigation_id=investigation_id, hypothesis_id=hypothesis_id, purpose=purpose, detail=detail)
         return self._readonly_tool_response("probe_vcd", result)
+
+    def read_wave_observation(self, observation_id: str, offset: int = 0, limit: int = 80) -> ToolResponse:
+        return self._readonly_tool_response("read_wave_observation", self.tools.read_wave_observation(observation_id, offset, limit))
+
+    def read_debug_evidence(self, evidence_id: str, offset: int = 0, max_chars: int = 12000) -> ToolResponse:
+        return self._readonly_tool_response("read_debug_evidence", self.tools.read_debug_evidence(evidence_id, offset, max_chars))
 
     def run_check(
         self,

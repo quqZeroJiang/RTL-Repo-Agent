@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 
 import re
@@ -55,7 +56,7 @@ class Stage4SpecBlocksAgent(BaseStageAgent):
             from ..schemas import ModuleSkeletonExport
             from ..utils.spec_mapping import module_spec_blocks
             record = next(r for r in stage3.module_records if r.module == module_name)
-            export = ModuleSkeletonExport.model_validate_json((self.output_root / record.export_file).read_text(encoding="utf-8"))
+            export = ModuleSkeletonExport.model_validate(read_artifact(self.output_root / record.export_file))
             bundle = next(m for m in partial_artifacts["modules"].modules if m.module == module_name)
             modules.append(module_spec_blocks(export, context, bundle, registry))
 

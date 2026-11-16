@@ -297,6 +297,14 @@ class BaseStageAgent:
                     node.state.last_error = str(exc)
                     node.save()
                 continue
+            except Exception as exc:
+                if self.stage_name != "stage5_codegen":
+                    raise
+                stagnant += 1
+                patch_error = f"Request failed: {type(exc).__name__}: {exc}"
+                patch_diagnostics = {"allowed_targets": sorted(targets or {}), "response_kind": "request_error"}
+                self.logger.warning("[%s] Request failed on turn %d; continuing bounded attempts: %s", self.stage_name, attempt, exc)
+                continue
             self._log_llm_raw_output(raw, attempt_label="initial" if attempt == 1 else f"local_repair_{attempt - 1}")
             if inspection is None:
                 inspection = adapter.inspect(raw)

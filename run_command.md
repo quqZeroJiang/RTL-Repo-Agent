@@ -5,6 +5,48 @@
 启动：`cd /home/mokita/RTL-Studio && ./start.sh`。
 迁移说明见 [docs/rtl-studio-migration.md](docs/rtl-studio-migration.md)。
 
+## RTL 多 Agent 批量实验
+
+```bash
+source .zerorepo/bin/activate
+
+# 列出 rtl_dataset 任务；检查本次组合，不调用模型。
+python scripts/run_rtl_experiments.py list
+python scripts/run_rtl_experiments.py run \
+  --tasks fpu --agents zerorepo \
+  --repeats 5 --concurrency-per-task 5 --dry-run
+
+# 正式运行：同一个 Agent 对 fpu 从零独立运行 5 次，5 次同时运行。
+python scripts/run_rtl_experiments.py run \
+  --tasks fpu --agents zerorepo \
+  --repeats 5 --concurrency-per-task 5 \
+  --config configs/zerorepo_config.yaml --output-root ./rtl_experiments
+
+# 在另一终端查看；将 <batch_id> 替换成启动时打印的批次 ID。
+python scripts/run_rtl_experiments.py watch --batch <batch_id>
+python scripts/run_rtl_experiments.py status --batch <batch_id> --json
+
+# 手动重试失败或中断实验，生成 attempt_002，保留旧 attempt。
+python scripts/run_rtl_experiments.py retry --batch <batch_id>
+python scripts/run_rtl_experiments.py retry --batch <batch_id> --run-ids fpu--zerorepo--003
+```
+
+`--agents zerorepo` 只选择一个 Agent；需要测试 Codex 或 Claude Code 时，将其替换为 `codex` 或 `claude_code`。`--repeats 5` 创建 5 次独立实验，`--concurrency-per-task 5` 允许这 5 次同时运行。每次使用独立进程、工作目录和运行状态，不共享生成结果。
+
+模型统一读取 YAML 的 `llm`；更换模型配置后运行新批次即可。输出层级为：
+
+```text
+rtl_experiments/<model>/<agent>/<batch_id>/<task>/run_001/attempt_001/
+```
+
+上面的命令会创建 `fpu/run_001/` 到 `fpu/run_005/` 五个实验目录，每个目录下首次运行均为 `attempt_001/`。
+
+最终 RTL 位于其中的 `workspace/rtl/`，日志位于 `logs/`，独立验证位于 `verification/`。批次汇总位于 `rtl_experiments/_batches/<batch_id>/summary.csv` 和 `summary.json`。
+
+并发数支持 1–5，重复次数为任意正整数。默认仅监测和提示，不自动超时或重试；需要硬时限时加 `--timeout-seconds 10800`。自定义输出根目录后，监控和重试也需传相同的 `--output-root`，或直接传批次目录。CLI 缺失和外部验证参考资源缺失会显示为启动阻塞。详细的工具路径、参考路径及其他 Agent 配置见 [README 的批量实验说明](README.md#多-agent-批量实验)。
+
+ZeroRepo 启用 KG 时，启动前会只读检查 Neo4j 连接和认证；`mode: required` 检查失败会显示启动阻塞，不会自动关闭 KG。数据库密码支持 YAML 中的 `${环境变量名}`，运行时在内存中展开。启动失败且尚未生成 RTL 的实验标为“未评测”，终端会显示具体错误；修复后用上面的 `retry` 命令创建新 attempt。
+
 ## 原 Agent 命令
 
 激活uv环境：

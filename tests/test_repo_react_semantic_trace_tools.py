@@ -364,10 +364,13 @@ def test_trace_signal_cause_returns_static_one_hop_and_child_output_boundary(tmp
         rtl_text=(
             "module top(input [7:0] a, output [7:0] y);\n"
             "assign y = a;\n"
+            "child u_child(.in(a),.out(y[7:0]));\n"
             "endmodule\n"
         ),
         kg_service=_TraceKg(),
     )
+
+    (tools.state.input.rtl_root / "child.sv").write_text("module child(input [7:0] in, output [7:0] out); assign out=in; endmodule\n")
 
     result = tools.trace_signal_cause("top", "y", time=10, expected_value="00000001")
 
@@ -384,16 +387,16 @@ def test_trace_signal_cause_returns_static_one_hop_and_child_output_boundary(tmp
         "signal": "out",
         "relation": "child_output_boundary",
     }.items() <= result["next_frontier"][0].items()
-    assert result["recommended_next_call"] == {
+    call = result["recommended_next_call"]
+    assert {key: call[key] for key in ("tool", "candidate_id", "reason")} == {
         "tool": "trace_signal_cause",
-        "args": {
-            "module_name": "child",
-            "signal_name": "out",
-            "time": 10,
-        },
         "candidate_id": "F1",
         "reason": "y is driven through instance u_child.out.",
     }
+    assert call["args"]["hierarchy_path"] == "u_child"
+    assert call["args"]["module_name"] == "child"
+    assert call["args"]["signal_name"] == "out"
+    assert call["args"]["investigation_id"] == result["investigation_id"]
     assert result["recommended_next_calls"][0] == result["recommended_next_call"]
     assert result["editable_rtl_blocks"][0]["rtl_block_id"] == "C1"
     assert result["editable_rtl_blocks"][0]["rtl_block_ref"] == "top:C1"
@@ -414,6 +417,7 @@ def test_trace_signal_cause_recommends_exact_round_key_child_port_next_hop(
         ),
         encoding="utf-8",
     )
+    (rtl_root / "aes_key_expand.sv").write_text("module aes_key_expand(output [127:0] round_key); assign round_key=128'b0; endmodule\n")
     workdir = tmp_path / "debug"
     workdir.mkdir()
     tools = RepoReActTools(
@@ -441,19 +445,19 @@ def test_trace_signal_cause_recommends_exact_round_key_child_port_next_hop(
         time=245,
     )
 
-    assert result["recommended_next_call"] == {
+    call = result["recommended_next_call"]
+    assert {key: call[key] for key in ("tool", "candidate_id", "reason")} == {
         "tool": "trace_signal_cause",
-        "args": {
-            "module_name": "aes_key_expand",
-            "signal_name": "round_key",
-            "time": 245,
-        },
         "candidate_id": "F1",
         "reason": (
             "round_key_wire is driven through instance "
             "u_key_expand.round_key."
         ),
     }
+
+
+    assert call["args"]["hierarchy_path"] == "u_key_expand"
+    assert call["args"]["signal_name"] == "round_key"
 
 
 def test_trace_signal_cause_samples_one_hop_vcd_values(tmp_path: Path) -> None:
@@ -486,7 +490,13 @@ $enddefinitions $end
     assert result["status"] == "ok"
     assert result["observed_value"] == "0"
     assert result["driver_candidates"][0]["rhs_observed_values"] == {"a": "1"}
-    assert result["driver_candidates"][0]["classification"] == "source_matches_expected_mux_wrong"
+    assert result["driver_candidates"][0]["classification"] == "assignment_observation_inconsistent"
+
+    tools.state.last_divergence_summary = {'status': 'sampling_alignment_unresolved'}
+    unresolved = tools.trace_signal_cause('top', 'y', time=10)
+    assert unresolved['status'] == 'static_only'
+    assert 'authoritative_sampling_alignment' in unresolved['missing_evidence']
+    assert unresolved['driver_candidates'][0]['classification'] == 'static_dependency'
     assert result["resolved_vcd_path"].endswith(".dut.y")
 
 
@@ -560,7 +570,7 @@ def test_trace_signal_frontier_is_condition_first_and_capped_at_twelve(tmp_path:
     ports = ", ".join([*(f"input c{i}" for i in range(8)), *(f"input a{i}" for i in range(8))])
     tools = _make_tools(
         tmp_path,
-        rtl_text=f"module top({ports}, output logic y);\\nalways @(*) if ({condition}) y = {rhs};\\nendmodule\\n",
+        rtl_text=f"module top({ports}, output logic y);\nalways @(*) if ({condition}) y = {rhs};\nendmodule\n",
     )
 
     result = tools.trace_signal_cause("top", "y", time=3)
@@ -622,7 +632,7 @@ $enddefinitions $end
 def test_trace_signal_cause_reverse_maps_child_input_to_parent_actual(tmp_path: Path) -> None:
     rtl_root = tmp_path / "rtl"
     rtl_root.mkdir()
-    write_artifact_text(rtl_root / "top.sv", "module top; endmodule\n", encoding="utf-8")
+    write_artifact_text(rtl_root / "top.sv", "module top(input [7:0] parent_bus); child u_child(.in(parent_bus),.out()); endmodule\n", encoding="utf-8")
     write_artifact_text(rtl_root / "child.sv",
         "module child(input [7:0] in, output [7:0] out);\nassign out = in;\nendmodule\n",
         encoding="utf-8",
@@ -654,7 +664,7 @@ def test_trace_signal_cause_reverse_maps_child_input_to_parent_actual(tmp_path: 
     assert result["boundary_mappings"][0]["mapping_direction"] == "child_to_parent"
     assert any(
         item["module"] == "top"
-        and item["signal"] == "a"
+        and item["signal"] == "parent_bus"
         and item["relation"] == "parent_input_boundary"
         for item in result["next_frontier"]
     )

@@ -11,6 +11,7 @@ For each obligation, select the smallest complete set of evidence supporting its
 Only source_evidence_ids are generated. Never copy source_refs, quotes, hashes, clocks, resets or protocol fields.
 An obligation's sources must be bound to its parent responsibility or a referenced applicable constraint.
 If necessary evidence is missing from those bindings, return evidence_binding_requests selecting verified EV IDs and a rationale. Preserve the actual behavior. Requests may only add evidence associations, never change ownership or architecture.
+Multiple requests for the same responsibility are combined; already bound evidence is a no-op. A binding batch is applied only after all requests pass validation. For binding errors, return a corrected evidence_binding_requests list; preserve the module design.
 The module_frame is only a concrete ANSI module header and endmodule, no implementation logic or block placeholders. Preserve authoritative port names, directions and widths. Propose concrete ports for inferred interfaces using boundary contracts.
 Structural blocks need stable unique block_id, block_label, block_kind, purpose, code_shape and depends_on IDs. Placeholder strings are compiled by the program.
 Use constraints only when applicable to the parent responsibility. List every mandatory state role on at least one obligation. Derive combinational, sequencing and integration choices from the specification; mark unspecified trigger/guard/timing explicitly instead of guessing.

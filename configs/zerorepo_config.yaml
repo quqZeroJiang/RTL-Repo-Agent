@@ -7,7 +7,7 @@
 llm:
   stream: true
   stream_include_usage: true
-  model: "deepseek-flash"
+  model: "deepseek-v4-pro"
   max_tokens: 65536
   temperature: 0.6
   reasoning_effort: "high"
@@ -68,7 +68,7 @@ rtl_kg:
   neo4j:
     uri: "bolt://localhost:7687"
     user: "neo4j"
-    password: "neo4j123456"
+    password: "${NEO4J_PASSWORD}"
 
 # ============================================================================
 # RTL Module Planner Configuration
@@ -121,11 +121,15 @@ rtl_debug:
   # "repo_react" uses the existing AgentScope debugger; "codex" starts the
   # task-scoped Codex Debug MCP backend.
   backend: "codex"
-  # Named Codex CLI profile. Leave codex_model empty so the profile selects
-  # both the model and reasoning effort.
-  codex_profile: "proxy-a"
+  # Use llm.model/base_url/api_key/reasoning_effort for the Codex process too.
+  # DeepSeek natively supports the Responses API used by Codex.
+  codex_use_llm_config: true
+  diagnosis_policy: "kg_guided"
+  # Used only when codex_use_llm_config is false (a local Codex CLI profile).
+  codex_profile: ""
   codex_model: ""
-  # Each non-empty validate_rtl_changes(action="evaluate") consumes one trial.
+  # Trusted-case Codex: cumulative candidate budget per run (capped at 30).
+  # Resume never adds trials; unchanged current candidates reuse their evaluation.
   max_trials: 30
   # Enable Codex subagents only for explicit multi-agent experiment groups.
   codex_multi_agent: false

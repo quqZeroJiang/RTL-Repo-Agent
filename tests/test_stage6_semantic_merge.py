@@ -405,7 +405,7 @@ def test_stage6_structure_parse_failure_is_fatal(tmp_path: Path, monkeypatch) ->
 def test_verilator_resolves_transitive_canonical_header_include(tmp_path: Path) -> None:
     merged_dir = artifact_dir(tmp_path, "merged")
     draft_dir = tmp_path / "draft"
-    merged_dir.mkdir()
+    merged_dir.mkdir(parents=True)
     draft_dir.mkdir()
     write_artifact_text(merged_dir / "config.v", "`define E203_CFG_WIDTH 8\n", encoding="utf-8")
     write_artifact_text(merged_dir / "e203_defines.v",

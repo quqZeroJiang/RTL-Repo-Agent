@@ -1,5 +1,6 @@
 """Regressions for repair locality, trustworthy completion, and crash recovery."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import copy
 import json
@@ -104,7 +105,7 @@ def test_stage3_repairs_only_decision_ledger(skeleton, tmp_path):
         del responses[index]["decision_ledger"]["chosen_decisions"][0]["reason"]
         responses.insert(index+1,{"decision_ledger":saved["design"]["decision_ledger"]})
     _, runner, backend, _, stage3, _=scenario(tmp_path,before_run=inject)
-    value=json.loads((runner.output_root/stage3.module_records[0].export_file).read_text())
+    value=read_artifact(runner.output_root/stage3.module_records[0].export_file)
     assert value["decision_ledger"]==saved["design"]["decision_ledger"]
     assert value["module_frame"]==saved["design"]["module_frame"]
     assert any('"sections":["decision_ledger"]' in c["user_prompt"] for c in backend.calls)
@@ -113,7 +114,7 @@ def test_stage3_repairs_only_decision_ledger(skeleton, tmp_path):
 def test_stage3_repairs_one_overlay_entry(skeleton, tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, _, _, stage3, _=scenario(tmp_path)
-    value=json.loads((runner.output_root/stage3.module_records[0].export_file).read_text())
+    value=read_artifact(runner.output_root/stage3.module_records[0].export_file)
     for overlay in value["block_behavior_overlays"]:
         expected=[o["obligation_id"] for o in value["behavioral_obligations"] if o["implementation_block_id"]==overlay["block_id"]]
         assert overlay["obligation_ids"]==expected
@@ -135,7 +136,7 @@ def test_stage3_rejects_invalid_patches_without_losing_candidate(skeleton, patch
         responses[index]["behavioral_obligations"][0]["source_evidence_ids"]=["EV_unknown"]
         responses[index+1:index+1]=[{"patches":patches},{"behavioral_obligations":[saved["design"]["behavioral_obligations"][0]]}]
     _, runner, backend, _, stage3, _=scenario(tmp_path,before_run=inject)
-    value=json.loads((runner.output_root/stage3.module_records[0].export_file).read_text())
+    value=read_artifact(runner.output_root/stage3.module_records[0].export_file)
     assert value["module_frame"]==saved["design"]["module_frame"]
     assert any("Untargeted design section: patches" in c["user_prompt"] for c in backend.calls)
 
@@ -196,12 +197,13 @@ def test_stage4_failed_plan_reuses_retrieval_on_restart(tmp_path, skeleton):
     task, runner, backend, _, _, stage4=scenario(tmp_path)
     path=runner.output_root/stage4.module_plan_files[0].plan_file
     original=path.read_text()
-    bad=json.loads(original); del bad["subtasks"][0]["description"]
+    from zerorepo.rtl_impl.compact_artifacts import artifact_loads
+    bad=artifact_loads(original); del bad["subtasks"][0]["description"]
     path.write_text(json.dumps(bad))
     count=len(backend.calls)
     runner.run(task,resume=True,end_stage="stage4")
     assert len(backend.calls)==count
-    assert json.loads(path.read_text())==json.loads(original)
+    assert read_artifact(path)==artifact_loads(original)
 
 
 def stage5_inputs(tmp_path, *, count=3):
@@ -224,8 +226,8 @@ def test_stage5_resumes_valid_prefix_after_third_subtask_fails(tmp_path):
     good = [make_stage5_code_payload(task.task_id, "toy", subtask, f"assign y{i} = a;") for i, subtask in enumerate(subtasks)]
     bad = make_stage5_code_payload(task.task_id, "toy", subtasks[2], "generate endgenerate")
     agent = Stage5Agent(PlannerLLMClient(backend=QueueBackend(good[:2] + [bad] * 3)), output_root=output)
-    with pytest.raises(StageGenerationError):
-        agent.run_module(task, inputs, "toy")
+    failed = agent.run_module(task, inputs, "toy")
+    assert failed.status == "failed" and "B3" in failed.failed_subtasks
     before = agent._workspace_file("toy").read_text(encoding="utf-8")
     checkpoint = agent._read_checkpoint("toy", task.task_id)
     assert checkpoint["status"] == "in_progress"
@@ -282,14 +284,17 @@ def test_stage5_plan_change_invalidates_only_affected_suffix(tmp_path):
     agent = Stage5Agent(PlannerLLMClient(backend=QueueBackend(good)), output_root=output)
     agent.run_module(task, inputs, "toy")
     plan_path = ArtifactLayout(output).module(4, Path("toy.json").stem, "plan.json")
-    plan = json.loads(plan_path.read_text())
+    plan = read_artifact(plan_path)
     plan["subtasks"][1]["constraints"] = ["A new source obligation"]
     write_artifact_text(plan_path, json.dumps(plan), encoding="utf-8")
     backend = QueueBackend(good[1:])
     resumed = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output)
     resumed.run_module(task, inputs, "toy")
     assert len(backend.calls) == 2
-    assert '"id": "B2"' in backend.calls[0]["user_prompt"]
+    from zerorepo.rtl_impl.module_planner.utils.prompt_context import SHARED_INPUT_MARKER, expand_shared_context
+    wire, _ = json.JSONDecoder().raw_decode(backend.calls[0]["user_prompt"].split(SHARED_INPUT_MARKER, 1)[1])
+    current = expand_shared_context(wire)["CURRENT_SUBTASK"]
+    assert current["id"] == "B2"
 
 
 def test_resume_interruption_does_not_discard_valid_cached_tail(tmp_path, monkeypatch):
@@ -309,7 +314,7 @@ def test_resume_interruption_does_not_discard_valid_cached_tail(tmp_path, monkey
     checkpoint = interrupted._read_checkpoint("toy")
     assert checkpoint["status"] == "completed"
     assert [item["subtask_id"] for item in checkpoint["subtasks"]] == ["B1", "B2", "B3"]
-    candidate = json.loads(next((artifact_dir(agent.workspace_root, ".stage5_candidates")).glob("toy/*/checkpoint.json")).read_text())
+    candidate = read_artifact(next((artifact_dir(agent.workspace_root, ".stage5_candidates")).glob("toy/*/checkpoint.json")))
     assert [item["subtask_id"] for item in candidate["subtasks"]] == ["B1"]
     assert [item["subtask_id"] for item in candidate["pending_subtasks"]] == ["B2", "B3"]
     resumed = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output)
@@ -343,8 +348,8 @@ def test_checkpoint_restores_last_committed_prefix_after_sidecar_write_failure(t
             raise OSError("simulated contract write failure")
         return write(module, entries, **kwargs)
     monkeypatch.setattr(agent, "_write_contracts_file", fail)
-    with pytest.raises(OSError):
-        agent.run_module(task, inputs, "toy")
+    result = agent.run_module(task, inputs, "toy")
+    assert result.status == "failed" and "Persistence failure" in result.failed_subtasks["B2"]
     assert len(agent._read_checkpoint("toy")["subtasks"]) == 1
     backend = QueueBackend([good[1]])
     resumed = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output)
@@ -360,7 +365,7 @@ def test_contract_comparison_is_not_mistaken_for_an_assignment(tmp_path):
     backend = QueueBackend([payload])
     agent = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output)
     agent.run_module(task, inputs, "toy")
-    contract = json.loads(agent._contracts_file("toy").read_text())["contracts"][0]
+    contract = read_artifact(agent._contracts_file("toy"))["contracts"][0]
     assert contract["contract"]["writes"] == ["y"]
     assert contract["analysis"]["mode"] == "heuristic_hints_only"
     assert len(backend.calls) == 1
@@ -388,19 +393,19 @@ def test_fragment_replacement_preserves_literal_backslashes(tmp_path):
     assert agent._fragment_sections(updated)["B1"][2] == replacement
 
 
-def test_stage5_request_failure_is_not_a_content_retry(tmp_path):
+def test_stage5_request_failure_is_bounded_and_returns_a_failed_record(tmp_path):
     task, output, inputs, _ = stage5_inputs(tmp_path, count=1)
     class FailedBackend(QueueBackend):
         def complete_with_memory(self, **kwargs):
             self.calls.append(kwargs)
             raise LLMRequestError("transport failed")
     backend = FailedBackend([])
-    with pytest.raises(LLMRequestError):
-        Stage5Agent(PlannerLLMClient(backend=backend), output_root=output).run_module(task, inputs, "toy")
-    assert len(backend.calls) == 1
+    result = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output).run_module(task, inputs, "toy")
+    assert result.status == "failed" and "B1" in result.failed_subtasks
+    assert len(backend.calls) == 3
 
 
-def test_runner_records_failure_blocks_parent_and_continues_independent_module(tmp_path, monkeypatch):
+def test_runner_attempts_parent_after_missing_child_and_continues_independent_module(tmp_path, monkeypatch):
     task = PlannerTaskInput(task_id="failure", spec_md_files=[str(tmp_path / "spec.md")])
     runner = PlannerRunner(output_root=tmp_path / "outputs", llm_backend=QueueBackend([]))
     runner.output_root.mkdir(parents=True, exist_ok=True)
@@ -422,11 +427,14 @@ def test_runner_records_failure_blocks_parent_and_continues_independent_module(t
         return ModuleCodegenRecord(module=module, workspace_file=str(path), completed_subtasks=["B1"])
     def stage6(task, inputs, module, record):
         merged.append(module)
+        if module == "bad":
+            raise StageGenerationError("Module remains unavailable after merge fallback")
         path = runner.stage6._merged_file(module)
         path.parent.mkdir(parents=True, exist_ok=True)
         write_artifact_text(path, f"module {module}; endmodule\n")
         return ModuleMergeRecord(module=module, fragment_file=record.workspace_file, merged_file=str(path))
     monkeypatch.setattr(runner, "_reuse_stage5_fragment_if_valid", lambda *args: None)
+    monkeypatch.setattr(runner, "_restore_debug_generation", lambda *args: (_ for _ in ()).throw(OSError("restore cache unavailable")))
     monkeypatch.setattr(runner.stage5, "run_module", stage5)
     monkeypatch.setattr(runner.stage6, "run_module", stage6)
     monkeypatch.setattr(runner.stage6, "validate_quality", lambda *args: [])
@@ -434,15 +442,15 @@ def test_runner_records_failure_blocks_parent_and_continues_independent_module(t
     monkeypatch.setattr(runner.debug_runner, "run_module_syntax_gate", lambda **kwargs: ModuleDebugResult(module=kwargs["module_name"], status="pass"))
     monkeypatch.setattr(runner.system_debug_runner, "run_system", lambda **kwargs: pytest.fail("Incomplete generation must not run system debug"))
     result = runner._run_stage6_per_module(task, inputs, specs)
-    assert generated == ["bad", "independent"]
-    assert merged == ["independent"]
+    assert generated == ["bad", "parent", "independent"]
+    assert merged == ["bad", "parent", "independent"]
     assert result.status == "failed" and result.system_debug.status == "skipped"
     assert result.latest_system_debug.debug_trials == 15
-    assert json.loads(latest_path.read_text()) == latest
-    manifest = json.loads((artifact_path(runner.output_root, "stage5_codegen.json")).read_text())
+    assert read_artifact(latest_path) == latest
+    manifest = read_artifact(artifact_path(runner.output_root, "stage5_codegen.json"))
     assert manifest["status"] == "failed"
     assert "original fragment failure" in manifest["module_files"][0]["error"]
-    assert manifest["module_files"][1]["status"] == "blocked"
+    assert manifest["module_files"][1]["status"] == "completed"
 
 
 def test_stage6_cache_requires_unchanged_fragment_content(tmp_path, monkeypatch):

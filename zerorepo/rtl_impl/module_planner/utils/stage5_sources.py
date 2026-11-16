@@ -1,5 +1,6 @@
 """Stable generation inputs and verifiable evidence for legacy checkpoints."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 
 from zerorepo.rtl_impl.artifact_layout import LAYOUT_VERSION, ArtifactLayout, artifact_path, artifact_dir
@@ -16,6 +17,27 @@ from .local_repair import fingerprint
 
 
 SOURCE_VERSION = "stage5_source_v2"
+
+
+def task_binding_view(bundle, task_id, *, child_interfaces=None):
+    """Conservative dependency projection; unknown coverage keeps all bindings."""
+    authority = bundle.child_interfaces if child_interfaces is None else child_interfaces
+    if bundle.refinement_status != "complete":
+        return [s.model_dump() for s in bundle.symbols], copy.deepcopy(authority)
+    selected = [s for s in bundle.symbols if s.declaration_owner == task_id or s.driver_owner == task_id
+                or task_id in s.consumers or s.direction != "internal"]
+    task = next(t for t in bundle.tasks if t.task_id == task_id)
+    text = json.dumps(task.model_dump(), ensure_ascii=False)
+    names = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_$]*\b", text))
+    selected = [s for s in bundle.symbols if s in selected or s.name in names]
+    connections = [c for c in bundle.connections if c.task_id == task_id]
+    children = {c.module for c in connections}
+    if children - {c.get("module") for c in authority}:
+        return [s.model_dump() for s in bundle.symbols], copy.deepcopy(authority)
+    # An instance without fixed connections is not safely scopeable.
+    interfaces = authority if task.process_kind == "instance" and not children else [
+        c for c in authority if c.get("module") in children]
+    return [s.model_dump() for s in selected], copy.deepcopy(interfaces)
 
 
 def task_prompt_context(payload):
@@ -165,17 +187,17 @@ class Stage5LogEvidence:
         output = root
         workspace = root
         try:
-            specs = Stage4SpecBlocksArtifact.model_validate_json((artifact_path(output, "spec_blocks.json")).read_text())
+            specs = Stage4SpecBlocksArtifact.model_validate(read_artifact(artifact_path(output, "spec_blocks.json")))
             spec = next(s for s in specs.modules if s.module == module)
-            repo = json.loads((artifact_path(output, "repo_skeleton.json")).read_text())
+            repo = read_artifact(artifact_path(output, "repo_skeleton.json"))
             children = next(s for s in repo["modules"] if s["module"] == module).get("children", [])
-            stage3 = json.loads((artifact_path(output, "module_skeletons.json")).read_text())
+            stage3 = read_artifact(artifact_path(output, "module_skeletons.json"))
             doc = next(s for s in stage3["module_records"] if s["module"] == module)["export_file"]
             key = fingerprint({"layout_version": LAYOUT_VERSION, "policy": "local_repair_v1", "module": module,
                 "fragments": (artifact_dir(workspace, "fragments") / f"{module}_fragments.v").read_text(),
                 "skeleton": (output / doc).read_text(), "spec": spec,
                 "children": {child: (artifact_dir(workspace, "merged") / f"{child}.v").read_text() for child in children}})
-            stamp = json.loads(ArtifactLayout(workspace).merge_inputs(module).read_text())
+            stamp = read_artifact(ArtifactLayout(workspace).merge_inputs(module))
             return key == stamp["input_fingerprint"] or self._verified_stage6_children(module) is not None
         except (OSError, ValueError, KeyError, TypeError, StopIteration):
             return False
@@ -189,26 +211,26 @@ class Stage5LogEvidence:
         workspace = root
         output = root
         try:
-            specs = Stage4SpecBlocksArtifact.model_validate_json((artifact_path(output, "spec_blocks.json")).read_text())
+            specs = Stage4SpecBlocksArtifact.model_validate(read_artifact(artifact_path(output, "spec_blocks.json")))
             spec = next(s for s in specs.modules if s.module == module)
-            repo = json.loads((artifact_path(output, "repo_skeleton.json")).read_text())
+            repo = read_artifact(artifact_path(output, "repo_skeleton.json"))
             children = next(s for s in repo["modules"] if s["module"] == module).get("children", [])
-            stage3 = json.loads((artifact_path(output, "module_skeletons.json")).read_text())
+            stage3 = read_artifact(artifact_path(output, "module_skeletons.json"))
             doc = next(s for s in stage3["module_records"] if s["module"] == module)["export_file"]
             skeleton = (output / doc).read_text()
             fragments = (artifact_dir(workspace, "fragments") / f"{module}_fragments.v").read_text()
-            stamp = json.loads(ArtifactLayout(workspace).merge_inputs(module).read_text())
+            stamp = read_artifact(ArtifactLayout(workspace).merge_inputs(module))
             allowed_keys = {stamp["input_fingerprint"]}
             for archived in (ArtifactLayout(output).cache("stage6_history")).glob(f"{module}_*.json"):
                 try:
-                    allowed_keys.add(json.loads(archived.read_text())["input_fingerprint"])
+                    allowed_keys.add(read_artifact(archived)["input_fingerprint"])
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
             roots = list((artifact_dir(workspace, "debug_system")).glob("*/state/codex_private"))
             roots.extend((artifact_dir(workspace, "debug_system")).glob("*/state/history/*/codex_private"))
             for private in roots:
                 try:
-                    state = json.loads((private / "session_state.json").read_text())
+                    state = read_artifact(private / "session_state.json")
                     baseline = private / "accepted_baseline" / "merged"
                     texts = {child: (baseline / f"{child}.v").read_text() for child in children}
                     import hashlib

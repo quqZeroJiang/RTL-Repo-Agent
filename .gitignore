@@ -468,6 +468,7 @@ rtl_outputs/rtl_spec_/trae-agent-artifacts/
 
 # Generated RTL outputs (large, not version-controlled)
 rtl_outputs/
+rtl_experiments/
 
 # ZeroRepo runtime workspaces (planner outputs, debug journals, KG state)
 **/.zerorepo/

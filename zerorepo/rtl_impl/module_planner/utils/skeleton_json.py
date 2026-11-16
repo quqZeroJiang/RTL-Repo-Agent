@@ -173,7 +173,7 @@ def compile_skeleton(draft, *, module, source_refs, context, registry):
     return export
 
 
-def render_skeleton(export):
+def _render_legacy_skeleton(export):
     """Five-section human view; never parsed as planning authority."""
     def dump(value):
         return json.dumps(value, ensure_ascii=False, indent=2)
@@ -190,6 +190,49 @@ def render_skeleton(export):
             + "\n```\n\n### Block Behavioral Overlay\n```json\n"
             + dump([o.model_dump() for o in export.block_behavior_overlays])
             + "\n```\n\n## 4. Decision Ledger\n```json\n" + dump(export.decision_ledger.model_dump()) + "\n```\n")
+
+
+def render_skeleton(export, *, compact=False):
+    """Readable design view; full evidence and derived overlays live in JSON."""
+    if not compact:
+        return _render_legacy_skeleton(export)
+    from .evidence import evidence_id
+    evidence = {}
+    lines = [f"# MODULE_SKELETON_DOC v4: {export.module}", "", "## Interface", "```verilog",
+             export.module_frame, "```", "", "## Structure"]
+    for block in export.structural_blocks:
+        lines += [f"- **{block.block_id}: {block.block_label}** ({block.block_kind}): {block.purpose}",
+                  f"  shape: {block.code_shape}; dependencies: {', '.join(block.depends_on) or 'none'}"]
+    lines += ["", "## Behavior"]
+    def fields(value, skip=()):
+        for key, item in value.items():
+            if key in skip or item in (None, "", [], {}):
+                continue
+            text = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            lines.append(f"- {key}: {text}")
+    fields(export.module_behavior.model_dump())
+    for obligation in export.behavioral_obligations:
+        value = obligation.model_dump()
+        lines += ["", f"### {obligation.obligation_id} → {obligation.implementation_block_id}"]
+        fields(value, ("obligation_id", "implementation_block_id", "source_refs"))
+        refs = []
+        for ref in value.get("source_refs", []):
+            identity = evidence_id(ref)
+            evidence[identity] = ref
+            refs.append(identity)
+        if refs:
+            lines.append("- evidence: " + ", ".join(refs))
+    lines += ["", "## Decisions and open issues"]
+    decisions = export.decision_ledger.model_dump()
+    decisions["chosen_decisions"] = [d for d in decisions["chosen_decisions"]
+        if d.get("decision") != "Use the listed structural blocks"]
+    for decision in decisions.pop("chosen_decisions"):
+        lines.append(f"- {decision['topic']}: {decision['decision']} ({decision['reason']})")
+    fields(decisions)
+    lines += ["", "## Evidence index", "Full quotes, state objects and derived overlays: [skeleton.json](skeleton.json)."]
+    for identity, ref in evidence.items():
+        lines.append(f"- {identity}: {ref.get('source_file', '')}:{ref.get('start_line', '')}–{ref.get('end_line', '')} {ref.get('section_path', '')}")
+    return "\n".join(lines) + "\n"
 
 
 def spec_context_view(registry, context, export):

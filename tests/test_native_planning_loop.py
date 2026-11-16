@@ -1,5 +1,6 @@
 """Native JSON design, entity feedback, deterministic tasks and JSON recovery."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 from copy import deepcopy
 import json
@@ -41,7 +42,7 @@ def draft_from_export(export):
 def design_fixture(planned):
     task, runner, _, inputs, stage3, _ = planned
     record = stage3.module_records[0]
-    export = ModuleSkeletonExport.model_validate_json((runner.output_root / record.export_file).read_text())
+    export = ModuleSkeletonExport.model_validate(read_artifact(runner.output_root / record.export_file))
     registry = EvidenceRegistry(inputs['stage2_input'])
     registry.register_tree(inputs['stage2_decomposition'])
     context = module_context(inputs['stage2_decomposition'], export.module)
@@ -68,12 +69,12 @@ def session(root, task, responses, resume=False, policy=None):
 
 def test_stage4_uses_no_model_and_tasks_are_exact(planned):
     _, runner, backend, _, stage3, stage4 = planned
-    stages = json.loads((runner.output_root / 'plan/metrics.json').read_text())['stages']
+    stages = read_artifact(runner.output_root / 'plan/metrics.json')['stages']
     assert not any(key.startswith('stage4') for key in stages)
     assert not backend.responses
     for record, plan_record in zip(stage3.module_records, stage4.module_plan_files):
-        export = ModuleSkeletonExport.model_validate_json((runner.output_root / record.export_file).read_text())
-        plan = json.loads((runner.output_root / plan_record.plan_file).read_text())
+        export = ModuleSkeletonExport.model_validate(read_artifact(runner.output_root / record.export_file))
+        plan = read_artifact(runner.output_root / plan_record.plan_file)
         metadata = task_metadata(export)
         for task, block in zip(plan['subtasks'], [next(b for b in export.structural_blocks if key == b.block_id+'_'+b.block_label) for key in metadata]):
             assert task['description'] == block.purpose and task['constraints'] == []
@@ -159,14 +160,14 @@ def test_timeout_resumes_saved_json_entities_without_regeneration(planned, tmp_p
     with pytest.raises(LLMRequestTimeoutError):
         run.execute(module='toy', prompt='design', context={}, validate=check)
     checkpoint = next((root/'plan/state/execution').glob('*.json'))
-    saved = json.loads(checkpoint.read_text())
+    saved = read_artifact(checkpoint)
     assert saved['candidate'] == bad and saved['api_attempts'] == 2
     backend, resumed = session(root, task, [{'behavioral_obligations': [valid['behavioral_obligations'][0]]}], resume=True)
     result = resumed.execute(module='toy', prompt='design', context={}, validate=check)
     assert result.status == 'validated' and len(backend.calls) == 1
     assert 'repair_scope' in backend.calls[0]['user_prompt']
     assert result.candidate['structural_blocks'] == valid['structural_blocks']
-    assert json.loads(checkpoint.read_text())['api_attempts'] == 3
+    assert read_artifact(checkpoint)['api_attempts'] == 3
 
 
 def test_more_than_three_content_rounds_share_one_node_budget(planned, tmp_path):
@@ -197,8 +198,17 @@ def test_stalled_json_returns_needs_repair_and_persists(planned, tmp_path):
     backend, run = session(tmp_path/'case', task, [bad, {}, {}])
     result = run.execute(module='toy', prompt='design', context={}, validate=validate)
     assert result.status == 'needs_repair' and len(backend.calls) == 3
-    state = json.loads(next((tmp_path/'case/plan/state/execution').glob('*.json')).read_text())
+    state = read_artifact(next((tmp_path/'case/plan/state/execution').glob('*.json')))
     assert state['status'] == 'needs_repair' and state['candidate'] == bad
+
+
+def test_rejected_structure_feedback_is_reported_once(planned, tmp_path):
+    task, valid, _ = design_fixture(planned)
+    issue = ArtifactIssue('module_frame', 'invalid_design', 'Invalid module frame', category='structure')
+    backend, run = session(tmp_path/'case', task, [valid, {}, {}])
+    result = run.execute(module='toy', prompt='design', context={}, validate=lambda _: (None, [issue]))
+    assert result.status == 'needs_repair' and len(backend.calls) == 3
+    assert result.issues == [issue]
 
 
 def test_stage2_repair_replaces_only_identified_entity():
@@ -240,8 +250,8 @@ def test_markdown_view_drift_does_not_invalidate_json_or_gate(tmp_path):
     count = len(backend.calls)
     runner.run(task, resume=True, end_stage='stage4')
     assert len(backend.calls) == count and report(case)['input_fingerprint'] == before
-    export = ModuleSkeletonExport.model_validate_json((runner.output_root/record.export_file).read_text())
-    assert path.read_text() == render_skeleton(export)
+    export = ModuleSkeletonExport.model_validate(read_artifact(runner.output_root/record.export_file))
+    assert path.read_text() == render_skeleton(export, compact=True)
     path.unlink()
     assert report(case)['status'] == 'passed' and path.exists()
 
@@ -251,7 +261,7 @@ def test_gate_rechecks_actual_spec_block_text_and_ids(tmp_path, field):
     case = scenario(tmp_path)
     runner = case[1]
     path = runner.layout.artifact('spec_blocks.json')
-    value = json.loads(path.read_text()); value['modules'][0]['blocks'][0][field] = 'invented' if field == 'text' else ['EV_unknown']
+    value = read_artifact(path); value['modules'][0]['blocks'][0][field] = 'invented' if field == 'text' else ['EV_unknown']
     path.write_text(json.dumps(value))
     result = report(case)
     assert result['status'] == 'failed' and any(e['code'] == 'spec_evidence_drift' for e in result['errors'])
@@ -287,7 +297,7 @@ def test_budget_exhaustion_retains_last_design(planned, tmp_path):
     backend, run = session(tmp_path/'case',task,[bad],policy={'max_api_attempts':1})
     with pytest.raises(PlanningBudgetExceeded, match='candidate and'):
         run.execute(module='toy',prompt='design',context={},validate=validate)
-    state=json.loads(next((tmp_path/'case/plan/state/execution').glob('*.json')).read_text())
+    state=read_artifact(next((tmp_path/'case/plan/state/execution').glob('*.json')))
     assert state['status']=='failed' and state['candidate']==bad and len(backend.calls)==1
 
 
@@ -305,7 +315,8 @@ def test_stage_template_fingerprint_is_scoped(monkeypatch):
     assert all(after[s]==before[s] for s in ('stage1','stage2','stage3'))
 
 
-def test_source_only_upstream_addition_carries_candidate_across_restart(tmp_path):
+@pytest.mark.parametrize("repeat_binding", [False, True])
+def test_source_only_upstream_addition_carries_candidate_across_restart(tmp_path, repeat_binding):
     from zerorepo.rtl_impl.module_planner import PlannerRunner
     from zerorepo.rtl_impl.module_planner.schemas import PlannerTaskInput
     saved={}
@@ -319,6 +330,8 @@ def test_source_only_upstream_addition_carries_candidate_across_restart(tmp_path
         for o in draft['behavioral_obligations']: o['source_evidence_ids']=ids[:1]
         draft['behavioral_obligations'][0]['source_evidence_ids']=ids[1:2]
         draft['evidence_binding_requests']=[{'responsibility_id':ru['responsibility_id'],'source_evidence_ids':ids[1:2], 'rationale':'Verified additional evidence for the unchanged reset/update responsibility'}]
+        if repeat_binding:
+            draft['evidence_binding_requests'].append(deepcopy(draft['evidence_binding_requests'][0]))
         saved['repair']=deepcopy(draft['behavioral_obligations'][1])
         draft['behavioral_obligations'][1]['implementation_block_id']='UNKNOWN'
         responses.insert(index+1,LLMRequestTimeoutError('source updated; repair interrupted'))
@@ -328,7 +341,7 @@ def test_source_only_upstream_addition_carries_candidate_across_restart(tmp_path
     with pytest.raises(LLMRequestTimeoutError): scenario(tmp_path,before_run=inject,artifacts={'retention':'full'})
     runner=saved['runner']
     task=PlannerTaskInput.model_validate(runner.llm_client.executor.scope['task'])
-    decomposition=json.loads(runner.layout.artifact('stage2_decomposition.json').read_text())
+    decomposition=read_artifact(runner.layout.artifact('stage2_decomposition.json'))
     from zerorepo.rtl_impl.module_planner.utils.evidence import evidence_id
     ru=decomposition['responsibilities'][0]
     assert {evidence_id(ref) for ref in ru['source_refs']} == set(saved['expected_ids'])
@@ -337,7 +350,7 @@ def test_source_only_upstream_addition_carries_candidate_across_restart(tmp_path
     result=resumed.run(task,resume=True,end_stage='stage4')
     assert result.stage4_status=='module_plans_planned'
     assert 'VALIDATION RESULT' in backend.calls[0]['user_prompt']
-    assert json.loads(resumed.layout.artifact('planning_gate_report.json').read_text())['status']=='passed'
+    assert read_artifact(resumed.layout.artifact('planning_gate_report.json'))['status']=='passed'
 
 
 def test_heading_only_and_code_fence_evidence_are_never_dropped():
@@ -391,7 +404,7 @@ def test_gate_rejects_changed_state_table_in_skeleton(tmp_path):
     case=scenario(tmp_path)
     runner,stage3=case[1],case[4]
     path=runner.output_root/stage3.module_records[0].export_file
-    value=json.loads(path.read_text()); value['state_objects'][0]['owner_responsibility_id']='foreign'
+    value=read_artifact(path); value['state_objects'][0]['owner_responsibility_id']='foreign'
     path.write_text(json.dumps(value))
     result=report(case)
     assert result['status']=='failed' and any(error['code']=='state_binding_drift' for error in result['errors'])
@@ -423,7 +436,7 @@ def test_unparseable_output_repair_and_full_regeneration_are_counted(planned,tmp
     backend,run=session(tmp_path/'case',task,['{"truncated":',valid])
     result=run.execute(module='toy',prompt='design',context={},validate=validate)
     assert result.status=='validated' and len(backend.calls)==2
-    metrics=json.loads((tmp_path/'case/plan/metrics.json').read_text())['stages']['stage3_module_skeletons']
+    metrics=read_artifact(tmp_path/'case/plan/metrics.json')['stages']['stage3_module_skeletons']
     assert metrics['content_repair_requests']==metrics['full_object_regeneration_requests']==1
     assert metrics['unknown_usage_attempts']==2
 
@@ -432,7 +445,7 @@ def test_partial_server_usage_remains_explicitly_unknown(tmp_path):
     from zerorepo.rtl_impl.module_planner.utils.execution import RequestExecutor
     executor=RequestExecutor(tmp_path)
     executor.record({'request_id':'partial','transport_attempt':1,'stage':'stage3','usage':{'input_tokens':None,'output_tokens':7},'status':'completed'})
-    metrics=json.loads((tmp_path/'plan/metrics.json').read_text())['stages']['stage3']
+    metrics=read_artifact(tmp_path/'plan/metrics.json')['stages']['stage3']
     assert metrics['unknown_usage_attempts']==1 and metrics['known_output_tokens']==7
 
 

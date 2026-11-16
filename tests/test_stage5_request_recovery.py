@@ -80,8 +80,11 @@ def test_whitespace_heartbeats_do_not_prevent_timeout(tmp_path, initial, reason)
     body = WhitespaceBody(initial=initial)
     async def handler(request):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=1,
-        first_content_timeout_seconds=0.4, idle_timeout_seconds=0.2)
+    # SDK streaming deserialization also initializes lazily. Leave enough wall
+    # time for that setup under concurrent simulator load; the deterministic
+    # clock test above independently checks the precise timeout semantics.
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=8,
+        first_content_timeout_seconds=2, idle_timeout_seconds=1)
     with pytest.raises(LLMRequestTimeoutError) as caught:
         run()
     assert caught.value.diagnostics["timeout_reason"] == reason
@@ -105,8 +108,10 @@ def test_no_content_timeout_retries_once_from_scratch_then_succeeds(tmp_path, mo
             assert body.closed
         return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "second"},
             content=wire('{"ok":true}', "stop") + b"data: [DONE]\n\n")
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=1,
-        first_content_timeout_seconds=0.15, retry_first_content_timeout=True)
+    # This checks retry semantics, not subsecond SDK/durable-filesystem speed.
+    # Keep a shared deadline with room for both attempt status publications.
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=5,
+        first_content_timeout_seconds=0.5, retry_first_content_timeout=True)
     assert run().choices[0].message.content == '{"ok":true}'
     assert calls[0] == calls[1] and len(calls) == 2
     retry = next(s for s in snapshots if s["status"] == "retrying")
@@ -126,7 +131,7 @@ def test_first_content_retry_exhaustion_and_opt_in(tmp_path, monkeypatch, retry_
     monkeypatch.setattr("zerorepo.rpg_gen.base.llm_client.providers.bounded_completion.random.uniform", lambda *_: 0.001)
     async def handler(request):
         await asyncio.sleep(10)
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=1,
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=3,
         first_content_timeout_seconds=0.15, retry_first_content_timeout=retry_enabled, max_retries=retries)
     with pytest.raises(LLMRequestTimeoutError) as caught:
         run()
@@ -166,6 +171,8 @@ def test_effective_body_idle_timeout_is_not_retried_even_with_opt_in(tmp_path):
 
 
 def test_sdk_default_read_timeout_cannot_preempt_call_budget(tmp_path):
+    from openai._base_client import get_platform
+    sdk_platform = get_platform()
     clients = []
     async def handler(request):
         assert request.extensions["timeout"]["read"] == 1
@@ -176,6 +183,9 @@ def test_sdk_default_read_timeout_cannot_preempt_call_budget(tmp_path):
     def factory():
         client = openai.AsyncOpenAI(api_key="local-test", max_retries=0, timeout=0.01,
             http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        # Match bounded()'s transport fixture: the OS probe's executor startup
+        # is unrelated to whether the per-call HTTP timeout overrides 0.01s.
+        client._platform = sdk_platform
         clients.append(client)
         return client
     result = create_bounded_chat_completion(factory, {"model": "mock", "messages": []}, stream=True,

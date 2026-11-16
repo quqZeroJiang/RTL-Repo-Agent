@@ -4,6 +4,7 @@ These checks establish traceability, not behavioral equivalence to the spec.
 Legacy artifacts are readable by schemas, but only v2 artifacts pass the gate.
 """
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import artifact_loads, read_artifact, storage_enabled
 
 import hashlib
 import re
@@ -396,7 +397,7 @@ def plan_sidecar_errors(root, plan, export, document, spec_blocks):
     import json
     from zerorepo.rtl_impl.retrieval_agent import BlockSpecRetrievalResult
     retrieval_path = ArtifactLayout(root).module(4, plan.module, "spec_refs.json")
-    retrieval = BlockSpecRetrievalResult.model_validate(json.loads(retrieval_path.read_text()))
+    retrieval = BlockSpecRetrievalResult.model_validate(read_artifact(retrieval_path))
     from .task_assembly import assemble_plan
     module_spec = next(m for m in spec_blocks.modules if m.module == plan.module)
     expected_plan, expected_refs = assemble_plan(export, module_spec)
@@ -433,7 +434,7 @@ def planning_report(root, planning_input, decomposition, repo, modules, stage3, 
     spec_blocks = None
     try:
         bodies["spec_blocks.json"] = ArtifactLayout(root).artifact("spec_blocks.json").read_text(encoding="utf-8")
-        spec_blocks = Stage4SpecBlocksArtifact.model_validate_json(bodies["spec_blocks.json"])
+        spec_blocks = Stage4SpecBlocksArtifact.model_validate(artifact_loads(bodies["spec_blocks.json"]))
     except (OSError, ValueError) as exc:
         add("invalid_spec_blocks", str(exc), "stage4")
     for message in ledger_errors(decomposition, planning_input):
@@ -492,12 +493,12 @@ def planning_report(root, planning_input, decomposition, repo, modules, stage3, 
             for relative in (record.export_file, record.spec_context_file, plan_record.plan_file):
                 if relative:
                     bodies[relative] = Path(root, relative).read_text(encoding="utf-8")
-            export = ModuleSkeletonExport.model_validate(json.loads(bodies[record.export_file]))
-            plan = ModulePlanArtifact.model_validate(json.loads(bodies[plan_record.plan_file]))
+            export = ModuleSkeletonExport.model_validate(artifact_loads(bodies[record.export_file]))
+            plan = ModulePlanArtifact.model_validate(artifact_loads(bodies[plan_record.plan_file]))
             from .skeleton_json import spec_context_view
             from .evidence import EvidenceRegistry
             expected_context = spec_context_view(EvidenceRegistry(planning_input), context, export).model_dump()
-            if json.loads(bodies[record.spec_context_file]) != expected_context:
+            if artifact_loads(bodies[record.spec_context_file]) != expected_context:
                 add("source_context_drift", "module source context differs from verified assignments", "stage3", name)
             if spec_blocks is not None and bundle is not None:
                 from .spec_mapping import module_spec_blocks
@@ -510,7 +511,7 @@ def planning_report(root, planning_input, decomposition, repo, modules, stage3, 
                 add("legacy_sidecar", "enhanced planning requires v3 skeleton and task sidecars", module=name)
             if export.module != name or plan.module != name:
                 add("module_identity", "sidecar module identity differs from manifest", module=name)
-            canonical = render_skeleton(export)
+            canonical = render_skeleton(export, compact=storage_enabled(Path(root) / "run.json"))
             doc_path = Path(root, record.doc_file)
             if not doc_path.exists() or doc_path.read_text(encoding="utf-8") != canonical:
                 from .artifact_store import atomic_write_text

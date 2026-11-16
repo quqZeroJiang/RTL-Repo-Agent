@@ -25,13 +25,22 @@ class ArtifactRetention:
                 raise ValueError("Unsupported RTL output layout version; choose a new case directory")
             if saved.get("task_id") != task_id:
                 raise ValueError("RTL output directory belongs to a different task")
+            from .compact_artifacts import STORAGE_VERSION
+            if saved.get("artifact_storage", STORAGE_VERSION) != STORAGE_VERSION:
+                raise ValueError("Unsupported artifact storage version; choose a new case directory")
+            return  # Resumes never migrate an existing case's storage policy.
+        from .compact_artifacts import STORAGE_VERSION
+        legacy = any((root / group).is_dir() and any((root / group).rglob("*.json"))
+                     for group in ("plan", "generate"))
         atomic_write_json(marker, {"layout_version": LAYOUT_VERSION, "task_id": task_id,
+            **({"artifact_storage": STORAGE_VERSION} if not legacy else {}),
             "artifacts": {"retention": self.mode},
             "directories": {"plan": "plan", "generate": "generate", "debug": "debug"}})
 
     @staticmethod
     def _json(path):
-        return json.loads(path.read_text(encoding="utf-8"))
+        from .compact_artifacts import read_artifact
+        return read_artifact(path)
 
     def _remove(self, path):
         # Resolve before removing: a symlink must never grant cleanup access to
@@ -49,6 +58,8 @@ class ArtifactRetention:
         marker = self.layout.case_root / "run.json"
         if not marker.is_file() or self._json(marker).get("layout_version") != LAYOUT_VERSION:
             return
+        if "artifact_storage" not in self._json(marker):
+            return  # Legacy recovery artifacts are not implicitly collected.
         stages = set(committed_stages)
         # Completed nodes are redundant only after their stage's authoritative
         # artifact is committed. Never collect unfinished repair candidates.
@@ -73,6 +84,9 @@ class ArtifactRetention:
             if requests.is_dir():
                 stages.update(path.name for path in requests.iterdir() if path.is_dir())
         for stage in stages:
+            owner = ("stage5_codegen" if stage.startswith("stage5_") else
+                     "stage6_merge" if stage.startswith("stage6_") else stage)
+            committed = stage in committed_stages or owner in committed_stages
             # RequestProgress appends stage/module/request-id to the trace root.
             requests = self.layout.traces(stage)
             for module_dir in requests.iterdir() if requests.is_dir() else []:
@@ -83,14 +97,14 @@ class ArtifactRetention:
                         state = self._json(status).get("status")
                     except (OSError, ValueError, AttributeError):
                         continue
-                    if state == "completed" and stage in committed_stages:
+                    if state == "completed" and committed:
                         self._remove(request)
                     elif state in {"failed", "interrupted"}:
                         failed.append(request)
                 for request in sorted(failed, key=lambda p: (self._json(p / "status.json").get("updated_at_ns", p.stat().st_mtime_ns), p.name))[:-1]:
                     self._remove(request)
             repairs = self.layout.traces(stage, "repairs")
-            if stage in committed_stages:
+            if committed:
                 self._remove(repairs)
             elif repairs.is_dir():
                 for module in repairs.iterdir():
@@ -103,6 +117,11 @@ class ArtifactRetention:
             self._remove(self.layout.directory("merge_drafts"))
             self._remove(self.layout.directory("merge_journal"))
             self._compact_debug_simulations()
+            # Contract results bind source content, not simulator binaries. Keep
+            # the harness and diagnostics; builds can be recreated when needed.
+            root = self.layout.case_root / "generate/traces/contract_checks"
+            for directory in root.rglob("obj_dir") if root.is_dir() else []:
+                self._remove(directory)
         self._prune_empty_trace_dirs()
 
     def _compact_generations(self):

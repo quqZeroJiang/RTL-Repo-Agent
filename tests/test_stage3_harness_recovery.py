@@ -1,5 +1,6 @@
 """Canonical source selection, independent transactions and progress budgets."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import copy
 import json
@@ -199,7 +200,7 @@ def test_two_stalled_repairs_stop_extension_and_keep_progress(tmp_path):
         agent._invoke_local_repair(prompt='four requirements', images=[], adapter=StepsAdapter(),
                                   max_attempts=3, allow_progress_extension=True)
     assert len(backend.calls) == 4
-    saved = json.loads(next((client.output_root / 'plan/state/execution').glob('*.json')).read_text())
+    saved = read_artifact(next((client.output_root / 'plan/state/execution').glob('*.json')))
     assert saved['candidate'] == {'value': 1}
 
 
@@ -209,7 +210,7 @@ def test_node_api_budget_still_stops_progress_and_retains_candidate(tmp_path):
         agent._invoke_local_repair(prompt='four requirements', images=[], adapter=StepsAdapter(),
                                   max_attempts=3, allow_progress_extension=True)
     assert len(backend.calls) == 4
-    saved = json.loads(next((client.output_root / 'plan/state/execution').glob('*.json')).read_text())
+    saved = read_artifact(next((client.output_root / 'plan/state/execution').glob('*.json')))
     assert saved['candidate'] == {'value': 3} and saved['api_attempts'] == 4
 
 
@@ -233,4 +234,4 @@ def test_two_module_gate_after_three_incremental_source_repairs(tmp_path, retent
     repairs=[c for c in backend.calls if "VALIDATION RESULT" in c["user_prompt"]]
     assert len(repairs)==3
     assert len(stage3.completed_modules)==len(stage4.completed_modules)==2
-    assert json.loads(runner.layout.artifact("planning_gate_report.json").read_text())["status"]=="passed"
+    assert read_artifact(runner.layout.artifact("planning_gate_report.json"))["status"]=="passed"

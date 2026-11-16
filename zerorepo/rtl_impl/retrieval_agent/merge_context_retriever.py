@@ -32,14 +32,43 @@ class MergeContextRetriever:
         module_plan: Any | None = None,
         dependency_context: Any | None = None,
     ) -> MergeContextRetrievalResult:
-        prompt = merge_context_select.build_prompt(
-            module_name=module_name,
-            spec_block_candidates=self._format_spec_candidates(module_spec),
-            module_skeleton=module_skeleton,
-            module_plan=self._to_pretty_json(module_plan),
-            dependency_context=self._to_pretty_json(dependency_context),
-            generated_fragments=generated_fragments,
-        )
+        from zerorepo.rtl_impl.module_planner.utils.prompt_context import shared_input_prompt
+        plan = self._json_ready(module_plan) or {}
+        all_refs = [block_id(b) for b in blocks(module_spec)]
+        required = set(interface_block_refs(module_spec))
+        tasks = plan.get("subtasks", []) if isinstance(plan, dict) else []
+        for task in tasks:
+            required.update(task.get("spec_refs", []))
+        required &= set(all_refs)
+        # No model may drop sources already assigned to implementation tasks.
+        # Remaining blocks are the ambiguous candidates for its selection.
+        task_index = [{key: task[key] for key in ("id", "target", "description", "spec_refs", "depends_on_task_ids") if key in task}
+                      for task in tasks]
+        dependency_view = self._json_ready(dependency_context) or {}
+        if isinstance(dependency_view, dict):
+            dependency_view = {k: v for k, v in dependency_view.items() if k in {
+                "module", "children", "instance_hints", "child_module_summaries", "cross_module_alignment", "global_defines_modules"}}
+        fragment_view = generated_fragments
+        try:
+            from zerorepo.rtl_impl.module_planner.utils.contract_analysis import analyze_rtl
+            observed = analyze_rtl(generated_fragments, module_frame=module_skeleton)
+            if observed.complete:
+                fragment_view = {"kind": "complete_static_index", "reads": observed.reads,
+                    "writes": observed.writes, "declarations": observed.declarations,
+                    "instances": observed.instances, "processes": observed.processes}
+        except Exception:
+            pass  # Uncertain parsing retains all original candidate code.
+        inputs = {"MODULE_NAME": module_name, "REQUIRED_SPEC_REFS": sorted(required),
+                  "SPEC_BLOCK_CANDIDATES": [{"block_id": block_id(b), "text": block_text(b)}
+                      for b in blocks(module_spec) if block_id(b) not in required],
+                  "MODULE_SKELETON": module_skeleton,
+                  "MODULE_PLAN": task_index if tasks else plan,
+                  "DEPENDENCY_CONTEXT": dependency_view,
+                  "GENERATED_FRAGMENTS": fragment_view}
+        prompt = shared_input_prompt(merge_context_select.SCHEMA_AND_RULES +
+            "\nREQUIRED_SPEC_REFS are already selected by task/interface ownership. Select additional blocks only where necessary; "
+            "the program unions required refs into the result. SPEC_BLOCK_CANDIDATES contains additional blocks only; "
+            "selected_spec_refs may be empty when no additions are needed. Do not reproduce specification bodies.", inputs)
         self._print_console(
             title=f"MERGE CONTEXT RETRIEVAL PROMPT [{module_name}]",
             body=(
@@ -48,16 +77,22 @@ class MergeContextRetriever:
             ),
         )
         try:
-            raw = self.llm_client.complete(
-                system_prompt=merge_context_select.SYSTEM_ROLE,
-                user_prompt=prompt,
-                images=None,
-            )
+            args = dict(system_prompt=merge_context_select.SYSTEM_ROLE, user_prompt=prompt, images=None)
+            factory = getattr(self.llm_client, "request_options", None)
+            if factory:
+                args["request_options"] = factory(stage="stage6_retrieval", module=module_name,
+                    output_root=self.output_root)
+            raw = self.llm_client.complete(**args)
             self._print_console(
                 title=f"MERGE CONTEXT RETRIEVAL RAW OUTPUT [{module_name}]",
                 body=raw if isinstance(raw, str) else self._to_pretty_json(raw),
             )
-            result = self._coerce_result(raw)
+            result = self._coerce_result(raw, required_refs=sorted(required))
+            # Validate unknown IDs before union so invalid output still falls back.
+            if set(result.selected_spec_refs) - set(all_refs):
+                raise ValueError("Unknown selected specification refs")
+            selected = set(result.selected_spec_refs) | required
+            result.selected_spec_refs = [ref for ref in all_refs if ref in selected]
             self._validate_result(result, module_name=module_name, module_spec=module_spec)
             self._print_console(
                 title=f"MERGE CONTEXT RETRIEVAL VALIDATED OUTPUT [{module_name}]",
@@ -97,13 +132,18 @@ class MergeContextRetriever:
             fallback_used=True,
         )
 
-    def _coerce_result(self, raw: Any) -> MergeContextRetrievalResult:
-        if isinstance(raw, MergeContextRetrievalResult):
+    def _coerce_result(self, raw: Any, *, required_refs=()) -> MergeContextRetrievalResult:
+        if isinstance(raw, MergeContextRetrievalResult) and not required_refs:
             return raw
         if isinstance(raw, BaseModel):
             payload = raw.model_dump()
         else:
             payload = repair_json_payload(raw)
+        if required_refs and isinstance(payload, dict):
+            selected = payload.get("selected_spec_refs")
+            if not isinstance(selected, list):
+                raise ValueError("selected_spec_refs must explicitly list additional sources")
+            payload = {**payload, "selected_spec_refs": list(dict.fromkeys([*selected, *required_refs]))}
         return MergeContextRetrievalResult.model_validate(payload)
 
     def _validate_result(

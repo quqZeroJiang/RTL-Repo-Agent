@@ -1,3 +1,4 @@
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 import json
 import logging
 from pathlib import Path
@@ -21,7 +22,7 @@ from zerorepo.rtl_impl.module_planner.utils.local_repair import fingerprint
 def saved_generation(tmp_path, monkeypatch):
     task, output, inputs, subtasks = stage5_inputs(tmp_path, count=1)
     write_artifact_text(Path(task.spec_md_files[0]), 'toy system specification\n')
-    plan = json.loads((output/'plan/stage4/modules/toy/plan.json').read_text())
+    plan = read_artifact(output/'plan/stage4/modules/toy/plan.json')
     leaf_plan = {**plan, 'module':'leaf'}
     write_artifact_text(output/'plan/stage4/modules/leaf/plan.json', json.dumps(leaf_plan))
     stage4 = inputs['stage4']
@@ -94,14 +95,14 @@ def test_debug_restore_rejects_source_changes_and_corruption_without_overwriting
         assert runner._restore_debug_generation(task,inputs)
     if change=='spec':inputs['spec_blocks'].modules[0].blocks[0].text+='Changed requirement'
     elif change=='plan':
-        p=runner.output_root/'plan/stage4/modules/leaf/plan.json';v=json.loads(p.read_text())
+        p=runner.output_root/'plan/stage4/modules/leaf/plan.json';v=read_artifact(p)
         v['subtasks'][0]['constraints']=['changed'];write_artifact_text(p, json.dumps(v))
     elif change=='source':write_artifact_text(Path(task.spec_md_files[0]), 'changed source')
     elif change=='accepted_corrupt':write_artifact_text(private/'accepted_baseline/merged/leaf.v', 'corrupt')
     elif change=='manual_rtl':write_artifact_text(merged/'leaf.v', 'manual edit outside lineage')
     elif change=='origin_corrupt':write_artifact_text(runner._debug_generation_origin/'leaf.v', 'corrupt')
     elif change=='binding_corrupt':
-        p=runner._debug_generation_binding_path();v=json.loads(p.read_text());v['source_fingerprint']='wrong';write_artifact_text(p, json.dumps(v))
+        p=runner._debug_generation_binding_path();v=read_artifact(p);v['source_fingerprint']='wrong';write_artifact_text(p, json.dumps(v))
     else:runner._allow_debug_generation_reuse=False
     before=tree_manifest(merged)
     assert runner._restore_debug_generation(task,inputs) is None
@@ -113,9 +114,20 @@ def test_accepted_change_after_interrupt_restores_only_verified_lineage(saved_ge
     assert runner._restore_debug_generation(task,inputs)
     accepted=private/'accepted_baseline/merged'
     write_artifact_text(accepted/'leaf.v', (accepted/'leaf.v').read_text().replace('{a,a}','{~a,~a}'))
-    p=private/'session_state.json';v=json.loads(p.read_text());v['accepted_manifest']=tree_manifest(accepted);write_artifact_text(p, json.dumps(v))
+    p=private/'session_state.json';v=read_artifact(p);v['accepted_manifest']=tree_manifest(accepted);write_artifact_text(p, json.dumps(v))
     assert runner._restore_debug_generation(task,inputs)
     assert (merged/'leaf.v').read_bytes()==(accepted/'leaf.v').read_bytes()
+
+
+def test_checker_upgrade_refreshes_evidence_without_discarding_accepted_debug_rtl(saved_generation, monkeypatch):
+    runner, task, inputs, _, merged, backend = saved_generation
+    assert runner._restore_debug_generation(task, inputs)
+    before = tree_manifest(merged)
+    monkeypatch.setattr('zerorepo.rtl_impl.module_planner.utils.generation_contracts.CHECKER_VERSION', 'checker_upgrade_test')
+    assert runner._restore_debug_generation(task, inputs)
+    assert tree_manifest(merged) == before and len(backend.calls) == 2
+    sidecar = read_artifact(runner.stage5._contracts_file('toy'))
+    assert sidecar['contracts'][0]['checks']['checker_version'] == 'checker_upgrade_test'
 
 
 def test_publish_failure_stops_before_remerge_and_can_resume(saved_generation,monkeypatch):

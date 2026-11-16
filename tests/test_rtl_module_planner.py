@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import importlib
 import json
@@ -2262,7 +2263,7 @@ def test_planner_runner_writes_contracts_json_and_resume_reuses_it(tmp_path):
     modules_target = artifact_path(output_root, "modules.json")
     assert target.exists()
     assert not modules_target.exists()
-    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload = read_artifact(target)
     assert payload["stage1_status"] == "contracts_completed"
     assert payload["completed_rounds"] == ["facts", "top_interface"]
     assert "image_contracts" not in payload
@@ -2346,7 +2347,7 @@ def test_planner_runner_writes_repo_skeleton_for_stage2(tmp_path):
     target = artifact_path(output_root, "repo_skeleton.json")
     assert isinstance(artifact, Stage2RepoSkeletonArtifact)
     assert target.exists()
-    payload = json.loads(target.read_text(encoding="utf-8"))
+    payload = read_artifact(target)
     assert payload["stage2_status"] == "repo_skeleton_planned"
     assert payload["top_module"] == "aes_cipher_top"
     assert "module_order" not in payload
@@ -2356,7 +2357,7 @@ def test_planner_runner_writes_repo_skeleton_for_stage2(tmp_path):
     assert decomposition_path.exists()
     decomposition = validate_model(
         Stage2DecompositionArtifact,
-        json.loads(decomposition_path.read_text(encoding="utf-8")),
+        read_artifact(decomposition_path),
     )
     assert decomposition.selected_candidate_id == "stage2_balanced"
     assert (artifact_path(output_root, "contracts.json")).exists()
@@ -2429,9 +2430,9 @@ def test_planner_runner_supports_stage3_execution(tmp_path):
     assert stage3.schema_version == "stage3_skeleton_json_v3"
     assert stage4.schema_version == "module_plans_v3"
     for record in stage3.module_records:
-        export = json.loads((runner.output_root / record.export_file).read_text())
+        export = read_artifact(runner.output_root / record.export_file)
         assert export["behavioral_obligations"] and export["structural_blocks"]
-        assert (runner.output_root / record.doc_file).read_text().startswith("# MODULE_SKELETON_DOC v3")
+        assert (runner.output_root / record.doc_file).read_text().startswith("# MODULE_SKELETON_DOC v4")
     assert not backend.responses
 
 
@@ -2585,42 +2586,42 @@ def test_planner_runner_supports_stage4_spec_block_splitting(tmp_path):
     assert stage3.schema_version == "stage3_skeleton_json_v3"
     assert stage4.schema_version == "module_plans_v3"
     for record in stage3.module_records:
-        export = json.loads((runner.output_root / record.export_file).read_text())
+        export = read_artifact(runner.output_root / record.export_file)
         assert export["behavioral_obligations"] and export["structural_blocks"]
-        assert (runner.output_root / record.doc_file).read_text().startswith("# MODULE_SKELETON_DOC v3")
+        assert (runner.output_root / record.doc_file).read_text().startswith("# MODULE_SKELETON_DOC v4")
     assert not backend.responses
 
 
 def test_stage4_spec_blocks_reuses_stage3_spec_context_sidecar(tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, backend, _, _, _ = scenario(tmp_path)
-    spec = json.loads(runner.layout.artifact("spec_blocks.json").read_text())
+    spec = read_artifact(runner.layout.artifact("spec_blocks.json"))
     assert spec["schema_version"] == "spec_blocks_v2"
     assert all(b["source_evidence_ids"] for m in spec["modules"] for b in m["blocks"])
     assert not any("[SOURCE_CHUNKS]" in call["user_prompt"] for call in backend.calls)
     for module in spec["modules"]:
-        refs = json.loads(runner.layout.module(4, module["module"], "spec_refs.json").read_text())
+        refs = read_artifact(runner.layout.module(4, module["module"], "spec_refs.json"))
         assert not refs["fallback_used"]
 
 
 def test_stage4_spec_blocks_falls_back_for_legacy_stage3_without_sidecar(tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, backend, _, _, _ = scenario(tmp_path)
-    spec = json.loads(runner.layout.artifact("spec_blocks.json").read_text())
+    spec = read_artifact(runner.layout.artifact("spec_blocks.json"))
     assert spec["schema_version"] == "spec_blocks_v2"
     assert all(b["source_evidence_ids"] for m in spec["modules"] for b in m["blocks"])
     assert not any("[SOURCE_CHUNKS]" in call["user_prompt"] for call in backend.calls)
     for module in spec["modules"]:
-        refs = json.loads(runner.layout.module(4, module["module"], "spec_refs.json").read_text())
+        refs = read_artifact(runner.layout.module(4, module["module"], "spec_refs.json"))
         assert not refs["fallback_used"]
 
 
 def test_stage4_module_plan_requires_interface_refs_for_first_decl_block(tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, _, _, _, stage4 = scenario(tmp_path)
-    specs = json.loads(runner.layout.artifact("spec_blocks.json").read_text())
+    specs = read_artifact(runner.layout.artifact("spec_blocks.json"))
     for record, spec in zip(stage4.module_plan_files, specs["modules"]):
-        plan = json.loads((runner.output_root / record.plan_file).read_text())
+        plan = read_artifact(runner.output_root / record.plan_file)
         required = {b["block_id"] for b in spec["blocks"] if b["declaration_support"]}
         assert required <= set(plan["subtasks"][0]["spec_refs"])
         assert all(t["constraints"] == [] for t in plan["subtasks"])
@@ -2814,7 +2815,7 @@ def test_stage5_prompt_includes_module_interface_blocks_when_subtask_refs_omit_t
     agent.run_incremental(task, {"stage4": stage4, "spec_blocks": spec_blocks})
 
     prompt = backend.calls[0]["user_prompt"]
-    assert "[MODULE_INTERFACE_SPEC_BLOCKS]" in prompt
+    assert '"MODULE_INTERFACE_SPEC_BLOCKS"' in prompt
     assert "PORT_INTERFACE_TEXT" in prompt
     assert "LOGIC_TEXT" in prompt
     assert "may be used only for module boundary facts" in prompt
@@ -2872,7 +2873,7 @@ def test_stage5_prompt_deduplicates_interface_blocks_already_selected(tmp_path):
 
     prompt = backend.calls[0]["user_prompt"]
     assert prompt.count("DEDUP_INTERFACE_TEXT") == 1
-    assert "[STAGE_CONTEXT]\nNone" in prompt
+    assert '"STAGE_CONTEXT"' not in prompt
     assert "module_interface_spec_refs" not in prompt
 
 
@@ -2954,7 +2955,7 @@ def test_stage5_prompt_includes_global_defines_when_available(tmp_path, monkeypa
 
     prompt = backend.calls[0]["user_prompt"]
     workspace_root = tmp_path / "case"
-    assert "[GLOBAL_DEFINES_CONTEXT]" in prompt
+    assert '"GLOBAL_DEFINES_CONTEXT"' in prompt
     assert "`define BIT_BLOCK 1044" in prompt
     assert "`define SD_BUS_W 4" in prompt
     assert "COMPACT_STAGE5_KG" in prompt
@@ -2969,7 +2970,7 @@ def test_stage5_prompt_includes_global_defines_when_available(tmp_path, monkeypa
 def test_stage5_prompt_includes_current_module_skeleton_context(tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, backend, _, stage3, _ = scenario(tmp_path, end_stage="stage5")
-    prompts = [c["user_prompt"] for c in backend.calls if "[CURRENT_SUBTASK]" in c["user_prompt"]]
+    prompts = [c["user_prompt"] for c in backend.calls if '"CURRENT_SUBTASK"' in c["user_prompt"]]
     assert prompts and any('"task_contract"' in p and '"OB_COMMIT"' in p for p in prompts)
     for record in stage3.module_records:
         frame, path = runner.stage5._read_module_skeleton_context(record)
@@ -3081,7 +3082,7 @@ def test_stage6_merge_agent_rejects_wrong_module_without_overwriting_merged(tmp_
 def test_planner_runner_supports_stage5_subtask_codegen_workspace(tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, _, _, _, _ = scenario(tmp_path, end_stage="stage5")
-    artifact = json.loads(runner.layout.artifact("stage5_codegen.json").read_text())
+    artifact = read_artifact(runner.layout.artifact("stage5_codegen.json"))
     assert artifact["status"] == "completed"
     assert all(runner.stage5._workspace_file(module).is_file() for module in artifact["module_order"])
 
@@ -4517,9 +4518,9 @@ def test_stage3_agent_builds_module_skeletons_incrementally(tmp_path):
     assert stage3.schema_version == "stage3_skeleton_json_v3"
     assert stage4.schema_version == "module_plans_v3"
     for record in stage3.module_records:
-        export = json.loads((runner.output_root / record.export_file).read_text())
+        export = read_artifact(runner.output_root / record.export_file)
         assert export["behavioral_obligations"] and export["structural_blocks"]
-        assert (runner.output_root / record.doc_file).read_text().startswith("# MODULE_SKELETON_DOC v3")
+        assert (runner.output_root / record.doc_file).read_text().startswith("# MODULE_SKELETON_DOC v4")
     assert not backend.responses
 
 
@@ -4534,7 +4535,7 @@ def test_stage3_agent_retries_portless_synthesizable_module_skeleton(tmp_path):
         responses[index]["module_frame"] = "module aes_key_expand_128; endmodule"
         responses.insert(index+1, {"module_frame":good["module_frame"]})
     _, runner, backend, _, stage3, _ = scenario(tmp_path, before_run=inject)
-    export = json.loads((runner.output_root/stage3.module_records[0].export_file).read_text())
+    export = read_artifact(runner.output_root/stage3.module_records[0].export_file)
     assert export["module_frame"] == saved["frame"]
     assert any('"sections":["module_frame"]' in c["user_prompt"] for c in backend.calls)
 
@@ -4940,12 +4941,12 @@ def test_stage3_module_frame_validation_does_not_require_interface_contract():
 def test_stage4_spec_blocks_uses_module_context_retrieval_for_unified_spec_without_section(tmp_path):
     from test_responsibility_refinement import scenario
     _, runner, backend, _, _, _ = scenario(tmp_path)
-    spec = json.loads(runner.layout.artifact("spec_blocks.json").read_text())
+    spec = read_artifact(runner.layout.artifact("spec_blocks.json"))
     assert spec["schema_version"] == "spec_blocks_v2"
     assert all(b["source_evidence_ids"] for m in spec["modules"] for b in m["blocks"])
     assert not any("[SOURCE_CHUNKS]" in call["user_prompt"] for call in backend.calls)
     for module in spec["modules"]:
-        refs = json.loads(runner.layout.module(4, module["module"], "spec_refs.json").read_text())
+        refs = read_artifact(runner.layout.module(4, module["module"], "spec_refs.json"))
         assert not refs["fallback_used"]
 
 

@@ -9,6 +9,7 @@ from contextlib import nullcontext
 import re
 import shutil
 import hashlib
+import time as clock_time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -534,6 +535,11 @@ class RepoReActToolState:
     last_divergence_summary: dict[str, Any] = field(default_factory=dict)
     last_signal_trace: dict[str, Any] = field(default_factory=dict)
     last_signal_trace_action_calls: int = -1
+    evidence_revision: dict[str, Any] = field(default_factory=dict)
+    active_investigation_id: str = ""
+    dynamic_evidence_available: bool = True
+    autonomous_debug: bool = False
+    investigation_diagnostic: dict[str, Any] = field(default_factory=dict)
     pending_post_patch_trace: dict[str, Any] = field(default_factory=dict)
 
 
@@ -2182,6 +2188,17 @@ class RepoReActTools:
             "semantic_invariants": semantic_invariants,
             "editable_rtl_blocks": editable_rtl_blocks,
             "block_alignment": block_alignment,
+            "structure_comparison": self._structure_comparison(module_name, module),
+            "implementation_associations": [
+                {**alignment, "association_status": "candidate", "revision_source_hash": self._structure_index().revision,
+                 "plan_subtask_ids": [str(task.get('id') or '') for task in selected_subtasks
+                    if any(str(alignment['planning_block_id']).lower() in str(task.get(key) or '').lower()
+                           for key in ('target', 'id'))],
+                 "spec_refs": sorted({str(ref) for task in selected_subtasks
+                    if str(alignment['planning_block_id']).lower() in str(task.get('target') or '').lower()
+                    for ref in task.get('spec_refs', [])})}
+                for alignment in block_alignment],
+            "association_scope": "code_candidates" if block_alignment else "module_context",
             "neighbors": neighbors,
             "provenance": provenance,
             "focus_applied": {
@@ -2215,7 +2232,7 @@ class RepoReActTools:
         return payload
 
     def _load_vcd(self) -> Any:
-        if VCDVCD is None:
+        if VCDVCD is None or not self.state.dynamic_evidence_available:
             return None
         vcd_path = self.state.input.debug_workdir / "wave.vcd"
         if not vcd_path.exists():
@@ -2253,7 +2270,30 @@ class RepoReActTools:
         edge: str | None = None,
         mode: str = "sample",
         max_rows: int = 80,
+        *, investigation_id: str | None = None, hypothesis_id: str | None = None,
+        purpose: str = "", detail: str = "auto",
     ) -> dict[str, Any]:
+        request = dict(signals=signals, time=time, time_range=time_range, edge=edge, mode=mode,
+                       max_rows=max(1, min(int(max_rows), 500)))
+        return self._investigation_support().probe(request, lambda: self._probe_vcd_raw(**request),
+            investigation_id=investigation_id, hypothesis_id=hypothesis_id, purpose=purpose, detail=detail)
+
+    def compact_debug_result(self, result, kind):
+        from zerorepo.rtl_impl.debug_agent.tool_evidence import compact_result
+        return compact_result(self._investigation_store().root / "tool_results", result, kind=kind,
+            revision=self._investigation_support().revision(), journal=self.state.journal)
+
+    def read_debug_evidence(self, evidence_id: str, offset: int = 0, max_chars: int = 12000):
+        from zerorepo.rtl_impl.debug_agent.tool_evidence import read_result
+        return read_result(self._investigation_store().root / "tool_results", evidence_id, offset, max_chars,
+            revision=self._investigation_support().revision())
+
+    def read_wave_observation(self, observation_id: str, offset: int = 0, limit: int = 80):
+        return self._investigation_support().read_observation(observation_id, offset, limit)
+
+    def _probe_vcd_raw(self, signals, time=None, time_range=None, edge=None, mode="sample", max_rows=80):
+        if not self.state.dynamic_evidence_available:
+            return {"status": "dynamic_evidence_unavailable", "reason": "No reliable waveform from this simulation revision"}
         vcd = self._load_vcd()
         if vcd is None:
             return {"status": "missing_vcd", "error": "wave.vcd not found or vcdvcd unavailable"}
@@ -2287,7 +2327,7 @@ class RepoReActTools:
             if clock_name is None:
                 return {"status": "missing_vcd", "error": f"Clock signal not found (hint: {clk_hint})"}
         self.state.observed_trace_or_sim = True
-        return sample_vcd_signals(
+        result = sample_vcd_signals(
             vcd,
             resolved,
             times=times,
@@ -2297,6 +2337,9 @@ class RepoReActTools:
             mode=mode,
             max_rows=max_rows,
         )
+        result["timescale"] = getattr(vcd, "timescale", None)
+        result["time_unit"] = "VCD ticks; interpret with timescale"
+        return result
 
     def _resolve_module_rtl_path(self, module_name: str) -> tuple[Path | None, dict[str, Any], list[str]]:
         warnings: list[str] = []
@@ -2564,357 +2607,130 @@ class RepoReActTools:
                 mappings.append(item)
         return mappings, []
 
+    def _structure_index(self):
+        from zerorepo.rtl_impl.rtl_kg.structure import StructureIndex
+        root = self.state.input.rtl_root or self.state.input.rtl_path.parent
+        manifest = tuple((str(p), hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink()
+            and p.suffix.lower() in {".v", ".sv"})
+        manifest = (manifest, bool(self.state.evidence_revision.get('candidate_id')))
+        if getattr(self, "_structure_manifest", None) != manifest:
+            self._structure_view = StructureIndex.build(root, self.state.input.top_module or self.state.input.module_name)
+            self._structure_manifest = manifest
+            kg = self.state.kg_service
+            if kg is not None and hasattr(kg, 'repo_uid') and getattr(kg, 'is_enabled', lambda: False)() and not manifest[1]:
+                self._structure_view.bind_service(kg)
+        return self._structure_view
+
+    def _structure_comparison(self, module_name, planned):
+        index = self._structure_index()
+        actual = index.modules.get(module_name, {})
+        instances = [{**{k: v for k, v in inst.items() if k != 'connections'},
+                      'source_path': actual.get('source_path'),
+                      'hierarchy_paths': ['.'.join(p for p in (path, inst['name']) if p)
+                          for path, target in index.hierarchy.items() if target['module'] == module_name]}
+                     for inst in actual.get('instances', [])]
+        return {'planned_children': planned.get('planned_children') or planned.get('children') or [],
+                'actual_instances': instances, 'source_hash': index.revision,
+                'differences_are_diagnostic_hints': True, 'diagnostics': index.diagnostics}
+
+    def _investigation_store(self):
+        from zerorepo.rtl_impl.debug_agent.signal_trace import InvestigationStore
+        return InvestigationStore(self.state.input.debug_workdir.parent / "investigation_state",
+                                  legacy_root=self.state.input.debug_workdir / "investigations")
+
+    def _investigation_support(self):
+        from zerorepo.rtl_impl.debug_agent.investigation import InvestigationSupport
+        return InvestigationSupport(self)
+
+    def ensure_signal_investigation(self, *, parent_id=""):
+        try:
+            result = self._investigation_support().ensure(parent_id=parent_id)
+        except Exception as exc:
+            result = {"method_status": "degraded", "investigation_id": None,
+                      "degraded_reasons": [f"{type(exc).__name__}: {exc}"]}
+        self.state.investigation_diagnostic = result if not result.get('investigation_id') else {}
+        if self.state.input.diagnosis_policy == 'kg_guided' and result.get('method_status') == 'degraded' and not result.get('investigation_id'):
+            self.state.journal.append_jsonl('investigation_journal.jsonl', {
+                'event': 'method_degraded', 'timestamp': clock_time.time(),
+                'revision': self.state.evidence_revision, 'degraded_reasons': result.get('degraded_reasons', [])})
+        return result
+
+    def record_debug_hypothesis(self, investigation_id, statement="", target_node_ids=None,
+                                predicted_observation="", observation_ids=None,
+                                assessment="proposed", hypothesis_id=None):
+        return self._investigation_support().hypothesis(investigation_id, statement, target_node_ids,
+            predicted_observation, observation_ids, assessment, hypothesis_id)
+
+    def _trace_revision(self):
+        wave = self.state.input.debug_workdir / 'wave.vcd'
+        return {**self.state.evidence_revision,
+                'dynamic_evidence_available': self.state.dynamic_evidence_available,
+                'wave_sha256': hashlib.sha256(wave.read_bytes()).hexdigest() if wave.is_file() and self.state.dynamic_evidence_available else '',
+                'sim_sha256': hashlib.sha256(self.state.last_sim_output.encode()).hexdigest()}
+
     @observed("tool", "沿信号关系检查失败线索", stage="diagnose")
     def trace_signal_cause(
-        self,
-        module_name: str,
-        signal_name: str,
-        time: int | None = None,
-        expected_value: str | None = None,
-        max_candidates: int = 5,
+        self, module_name: str, signal_name: str, time: int | None = None,
+        expected_value: str | None = None, max_candidates: int = 5, *,
+        hierarchy_path: str | None = None, bit_range: list[int] | None = None,
+        mode: str = "step", max_depth: int = 3, max_nodes: int = 100,
+        sampling_mode: str = "auto", investigation_id: str | None = None,
+        _origin: str = "agent",
     ) -> dict[str, Any]:
+        from zerorepo.rtl_impl.debug_agent.signal_trace import TraceEngine
         if not module_name.strip() or not signal_name.strip():
             return {"status": "error", "error": "module_name and signal_name are required"}
-        max_candidates = max(1, min(int(max_candidates), 20))
-        leaf = _signal_leaf(signal_name)
+        previous = self._investigation_store().read(investigation_id) if investigation_id else {}
+        continued_frontier = any(n.get('module') == module_name and n.get('signal') == signal_name
+            and (hierarchy_path is None or n.get('hierarchy_path') == hierarchy_path)
+            and (time is None or n.get('time') == time) for n in previous.get('frontier', []))
         trace_time, expected = self._trace_time_and_expected(signal_name, time, expected_value)
-        rtl_path, module_metadata, warnings = self._resolve_module_rtl_path(module_name)
-        if rtl_path is None:
-            return {
-                "status": "error",
-                "module": module_name,
-                "signal": leaf,
-                "error": f"RTL source for module `{module_name}` was not found",
-                "warnings": warnings,
-            }
-
-        rtl_text = rtl_path.read_text(encoding="utf-8", errors="replace")
-        module_text, line_offset = self._extract_module_source(rtl_text, module_name)
-        blocks = parse_rtl_blocks(module_text)
-        if line_offset:
-            blocks = [
-                replace(block, start_line=block.start_line + line_offset, end_line=block.end_line + line_offset)
-                for block in blocks
-            ]
-        assignments = parse_rtl_assignments(module_text, blocks)
-        direct_drivers = [item for item in assignments if _signal_leaf(item.lhs) == leaf]
-
-        vcd = self._load_vcd()
-        resolved_paths: dict[str, str] = {}
-        sample_cache: dict[str, str | None] = {}
-        vcd_ctx = self._vcd_context(vcd) if vcd is not None else {"dut": None, "ref": None}
-
-        def sample_signal(*, leaf: str, t: int, prefer_dut: bool = True) -> str | None:
-            del prefer_dut
-            cache_key = f"{leaf}@{t}"
-            if cache_key in sample_cache:
-                return sample_cache[cache_key]
-            if vcd is None:
-                sample_cache[cache_key] = None
-                return None
-            alias = f"dut.{leaf}" if vcd_ctx.get("dut") else leaf
-            resolved = resolve_vcd_signal(
-                vcd,
-                alias,
-                dut_instance=vcd_ctx.get("dut"),
-                ref_instance=vcd_ctx.get("ref"),
-            )
-            if resolved.get("status") != "ok":
-                sample_cache[cache_key] = None
-                return None
-            full_path = str(resolved["full_path"])
-            resolved_paths[leaf] = full_path
-            tv = _vcd_time_values(vcd, full_path)
-            value = _vcd_value_at(tv, t, inclusive=True) if tv is not None else None
-            sample_cache[cache_key] = value
-            return value
-
-        actual = sample_signal(leaf=leaf, t=trace_time, prefer_dut=True) if trace_time is not None else None
-        driver_candidates: list[dict[str, Any]] = []
-        for assignment in direct_drivers[:max_candidates]:
-            step = build_assignment_trace_step(
-                signal=leaf,
-                expected=expected,
-                actual=actual,
-                fail_time=trace_time or 0,
-                assignment=assignment,
-                sample_signal=sample_signal,
-            )
-            if vcd is None or trace_time is None:
-                if step["classification"] != "constant_assignment":
-                    step["classification"] = "static_dependency"
-                    step["reason"] = "Static one-hop dependency found; waveform evidence is unavailable."
-            if assignment.clocking in {"seq", "latch"} or assignment.kind == "nonblocking":
-                step["needs_edge_probe"] = True
-                step["sampling_note"] = (
-                    "Same-time values do not prove a sequential transfer; inspect the relevant clock edge if needed."
-                )
-            driver_candidates.append(step)
-
-        kg_drivers: list[dict[str, Any]] = []
+        alignment_unresolved = False
+        if sampling_mode == "auto":
+            div = self.state.last_divergence_summary or {}
+            first = div.get('first_divergence') or {}
+            sampling_mode = div.get("sampling_mode") or first.get('sampling_mode') or "stable"
+            alignment_unresolved = div.get('status') in {'sampling_alignment_unresolved', 'failure_signal_unmapped', 'no_pair_found'}
+        vcd = None if alignment_unresolved or not self.state.dynamic_evidence_available else self._load_vcd()
+        engine = TraceEngine(self._structure_index(), vcd, self._trace_revision(),
+                             dut_instance=self._vcd_context(vcd).get('dut') if vcd else None)
+        result = engine.trace(module_name, _signal_leaf(signal_name), trace_time, expected,
+            hierarchy_path=hierarchy_path, bit_range=bit_range, mode=mode, max_depth=max_depth,
+            max_nodes=max_nodes, max_candidates=max_candidates, sampling_mode=sampling_mode)
         kg = self.state.kg_service
-        if kg is not None and getattr(kg, "is_enabled", lambda: False)():
-            try:
-                result = kg.query(
-                    kg_templates.GET_SIGNAL_DEBUG_CONTEXT,
-                    {"module_name": module_name, "signal_name": leaf},
-                    limit=100,
-                )
-                for row in result.get("rows") or []:
-                    kg_drivers.extend(item for item in row.get("drivers") or [] if isinstance(item, dict))
-            except Exception as exc:  # noqa: BLE001
-                warnings.append(f"KG driver enrichment failed: {type(exc).__name__}: {exc}")
-        for candidate in driver_candidates:
-            assignment = candidate.get("assignment") or {}
-            start_line = int(assignment.get("start_line") or 0)
-            candidate["kg_drivers"] = [
-                item
-                for item in kg_drivers
-                if not item.get("sl")
-                or int(item.get("sl") or 0) <= start_line <= int(item.get("el") or item.get("sl") or 0)
-            ] or kg_drivers[:5]
-
-        frontier_candidates_all: list[dict[str, Any]] = []
-        for candidate in driver_candidates:
-            assignment = candidate.get("assignment") or {}
-            classification = str(candidate.get("classification") or "")
-            assignment_id = str(candidate.get("assignment_id") or assignment.get("id") or "")
-            if classification == "condition_blocks_update":
-                condition_priority = 110
-                rhs_priority = 80
-            elif classification in {
-                "lhs_matches_rhs_continue_upstream",
-                "missing_vcd_signal",
-                "static_dependency",
-                "source_matches_expected_mux_wrong",
-                "rhs_matches_expected_lhs_stale",
-            }:
-                condition_priority = 50
-                rhs_priority = 100
-            else:
-                condition_priority = 60
-                rhs_priority = 80
-            for condition, value in (candidate.get("condition_values") or {}).items():
-                frontier_candidates_all.append(
-                    {
-                        "module": module_name,
-                        "signal": condition,
-                        "value": value,
-                        "relation": "local_condition",
-                        "source_assignment_id": assignment_id,
-                        "source_driver_classification": classification,
-                        "priority": condition_priority,
-                        "traceable": True,
-                        "boundary": False,
-                        "reason": (
-                            "Condition participates in selecting or enabling the direct assignment"
-                            + (
-                                " and appears to block this branch."
-                                if classification == "condition_blocks_update"
-                                else "."
-                            )
-                        ),
-                    }
-                )
-            for rhs, value in (candidate.get("rhs_observed_values") or {}).items():
-                frontier_candidates_all.append(
-                    {
-                        "module": module_name,
-                        "signal": rhs,
-                        "value": value,
-                        "relation": "local_rhs",
-                        "source_assignment_id": assignment_id,
-                        "source_driver_classification": classification,
-                        "priority": rhs_priority,
-                        "traceable": True,
-                        "boundary": False,
-                        "reason": candidate.get("reason"),
-                    }
-                )
-
-        boundary_signals = [leaf, *[item["signal"] for item in frontier_candidates_all]]
-        boundary_mappings, boundary_warnings = self._signal_boundary_mappings(module_name, boundary_signals)
-        warnings.extend(boundary_warnings)
-        context_candidates: list[dict[str, Any]] = []
-        for mapping in boundary_mappings:
-            port_direction = mapping.get("direction")
-            direction = mapping.get("mapping_direction")
-            if direction == "parent_to_child" and port_direction in {"output", "inout"}:
-                frontier = {
-                    "module": mapping.get("child_module"),
-                    "signal": mapping.get("child_port"),
-                    "relation": "child_output_boundary",
-                    "source_assignment_id": next(
-                        (
-                            item.get("source_assignment_id")
-                            for item in frontier_candidates_all
-                            if item.get("signal") == mapping.get("matched_signal")
-                        ),
-                        None,
-                    ),
-                    "source_driver_classification": "instance_output_boundary",
-                    "priority": 130,
-                    "traceable": True,
-                    "boundary": True,
-                    "reason": (
-                        f"{mapping.get('matched_signal')} is driven through instance "
-                        f"{mapping.get('instance_name')}.{mapping.get('child_port')}."
-                    ),
-                }
-            elif direction == "child_to_parent" and port_direction in {"input", "inout"}:
-                parent_signal = _simple_connection_signal(str(mapping.get("connection_expression") or ""))
-                if not parent_signal:
-                    continue
-                frontier = {
-                    "module": mapping.get("parent_module"),
-                    "signal": parent_signal,
-                    "relation": "parent_input_boundary",
-                    "source_assignment_id": None,
-                    "source_driver_classification": "instance_input_boundary",
-                    "priority": 130,
-                    "traceable": True,
-                    "boundary": True,
-                    "reason": (
-                        f"Child input {mapping.get('child_port')} is connected from "
-                        f"{mapping.get('parent_module')}.{mapping.get('connection_expression')}."
-                    ),
-                }
-            else:
-                continue
-            frontier_candidates_all.append(frontier)
-            context_candidates.append(
-                {
-                    "module": frontier["module"],
-                    "relation": frontier["relation"],
-                    "reason": frontier["reason"],
-                    "semantics_included": False,
-                }
-            )
-
-        deduped_frontier, frontier_truncated = self._select_frontier_candidates(
-            frontier_candidates_all,
-            limit=12,
-        )
-        for item in deduped_frontier:
-            item["recommended_call"] = self._frontier_recommended_call(
-                item,
-                trace_time=trace_time,
-            )
-
-        if not direct_drivers:
-            stop_reason = "no_assignment_driver"
-        elif len(direct_drivers) > max_candidates:
-            stop_reason = "candidate_limit_reached"
-        else:
-            stop_reason = "one_hop_complete"
-        status = "ok" if vcd is not None and trace_time is not None else "static_only"
-        self.state.observed_rtl = True
-        self.state.observed_trace_or_sim = self.state.observed_trace_or_sim or vcd is not None
-        self.state.observed_tb_or_spec_or_kg = self.state.observed_tb_or_spec_or_kg or bool(kg_drivers or boundary_mappings)
-        driver_block_ids = list(
-            dict.fromkeys(
-                str(candidate.get("driver_block_id") or "")
-                for candidate in driver_candidates
-                if candidate.get("driver_block_id")
-            )
-        )
-        block_by_id = {block.id: block for block in blocks}
-        editable_rtl_blocks = [
-            self._rtl_block_payload(module_name, rtl_path, block_by_id[block_id])
-            for block_id in driver_block_ids
-            if block_id in block_by_id
-        ]
-        focus_context = {
-            "signals": [leaf],
-            "rtl_block_ids": driver_block_ids,
-            "rtl_block_refs": [
-                str(item["rtl_block_ref"]) for item in editable_rtl_blocks
-            ],
-        }
-        recommended_next_calls: list[dict[str, Any]] = []
-        recommended_next_call: dict[str, Any] | None = None
-        traceable_frontier = [
-            item for item in deduped_frontier if item.get("traceable") and item.get("recommended_call")
-        ]
-        if traceable_frontier:
-            recommended_next_call = dict(traceable_frontier[0]["recommended_call"])
-            recommended_next_calls.append(recommended_next_call)
-        if driver_candidates:
-            focused_blocks = [
-                block_by_id[block_id]
-                for block_id in driver_block_ids
-                if block_id in block_by_id
-            ]
-            recommended_next_calls.append(
-                {
-                    "tool": "read_context",
-                    "args": {
-                        "kind": "lines",
-                        "path": str(rtl_path),
-                        "start": (
-                            min(block.start_line for block in focused_blocks)
-                            if focused_blocks
-                            else min(
-                                int((candidate.get("assignment") or {}).get("start_line") or 1)
-                                for candidate in driver_candidates
-                            )
-                        ),
-                        "end": (
-                            max(block.end_line for block in focused_blocks)
-                            if focused_blocks
-                            else max(
-                                int((candidate.get("assignment") or {}).get("end_line") or 1)
-                                for candidate in driver_candidates
-                            )
-                        ),
-                    },
-                }
-            )
-        recommended_next_calls.append(
-            {
-                "tool": "read_module_semantics",
-                "args": {
-                    "module_name": module_name,
-                    "sections": ["spec", "skeleton", "plan"],
-                    "focus_signals": [leaf],
-                    "focus_blocks": driver_block_ids,
-                },
-            }
-        )
-        payload = {
-            "status": status,
-            "module": module_name,
-            "signal": leaf,
-            "resolved_vcd_path": resolved_paths.get(leaf),
-            "time": trace_time,
-            "observed_value": actual,
-            "expected_value": expected,
-            "rtl_path": str(rtl_path),
-            "driver_candidates": driver_candidates,
-            "next_frontier": deduped_frontier,
-            "frontier_candidates": deduped_frontier,
-            "frontier_truncated": frontier_truncated,
-            "boundary_mappings": boundary_mappings,
-            "context_escalation_candidates": context_candidates,
-            "editable_rtl_blocks": editable_rtl_blocks,
-            "focus_context": focus_context,
-            "recommended_next_call": recommended_next_call,
-            "recommended_next_calls": recommended_next_calls,
-            "stop_reason": stop_reason,
-            "warnings": warnings,
-            "provenance": {
-                "module_uid": module_metadata.get("module_uid"),
-                "module_start_line": module_metadata.get("module_start_line"),
-                "module_end_line": module_metadata.get("module_end_line"),
-                "kg_driver_count": len(kg_drivers),
-                "assignment_count": len(direct_drivers),
-                "vcd_available": vcd is not None,
-                "one_hop_only": True,
-            },
-        }
-        self.state.last_signal_trace = payload
+        if result.get("status") in {"ok", "static_only"}:
+            if alignment_unresolved:
+                result['missing_evidence'].append('authoritative_sampling_alignment')
+                result['recommended_next_calls'].append({'tool': 'run_check', 'args': {'mode': 'first_divergence'}})
+            if kg is not None and getattr(kg, "is_enabled", lambda: False)() and not self.state.evidence_revision.get("candidate_id"):
+                try:
+                    rows = kg.query(kg_templates.GET_SIGNAL_DEBUG_CONTEXT,
+                        {"module_name": module_name, "signal_name": _signal_leaf(signal_name)}, limit=100).get("rows", [])
+                    drivers = [driver for row in rows for driver in row.get("drivers", []) if driver]
+                    for candidate in result["driver_candidates"]:
+                        candidate["kg_drivers"] = [driver for driver in drivers if
+                            not driver.get("sl") or int(driver["sl"]) <= candidate["assignment"]["start_line"] <= int(driver.get("el") or driver["sl"])]
+                except Exception as exc:
+                    result.setdefault("warnings", []).append({"reason": f"KG enrichment unavailable: {exc}"})
+            result = self._investigation_store().save_trace(result, investigation_id)
+        if result.get("investigation_id"):
+            self.state.active_investigation_id = result["investigation_id"]
+            result['provenance']['continued_frontier'] = continued_frontier
+            self._investigation_support().traced(result, _origin)
+        self.state.last_signal_trace = result
         self.state.last_signal_trace_action_calls = int(self.state.action_calls)
-        return payload
+        self.state.observed_rtl = True
+        self.state.observed_trace_or_sim = self.state.observed_trace_or_sim or engine.vcd is not None
+        self.state.observed_tb_or_spec_or_kg = self.state.observed_tb_or_spec_or_kg or kg is not None
+        return result
+
+    def get_signal_investigation(self, investigation_id: str, offset: int = 0, limit: int = 100):
+        result = self._investigation_support().page(investigation_id, offset, limit)
+        if result.get("status") == "ok":
+            result["stale"] = result["revision"] != {
+                "source_hash": self._structure_index().revision, **self._trace_revision()}
+        return result
 
     @observed("tool", "查询本轮知识图谱", stage="diagnose")
     def query_rtl_kg(
@@ -2930,10 +2746,13 @@ class RepoReActTools:
         instance_name: str | None = None,
     ) -> dict[str, Any]:
         kg = self.state.kg_service
-        if kg is None or not getattr(kg, "is_enabled", lambda: False)():
+        candidate_overlay = bool(self.state.evidence_revision.get('candidate_id'))
+        if not candidate_overlay and (kg is None or not getattr(kg, "is_enabled", lambda: False)()):
             return {"status": "kg_unavailable", "query_type": query_type}
         try:
-            if query_type == "module_interface":
+            if candidate_overlay:
+                result = self._structure_index().query(query_type, module_name, signal_name, instance_name)
+            elif query_type == "module_interface":
                 result = kg.query(kg_templates.GET_MODULE_INTERFACE, {"module_name": module_name}, limit=50)
             elif query_type == "module_instances":
                 result = kg.query(kg_templates.GET_CHILD_MODULE_CONTEXT, {"parent_module": module_name}, limit=100)
@@ -2952,7 +2771,26 @@ class RepoReActTools:
                     limit=100,
                 )
             self.state.observed_tb_or_spec_or_kg = True
-            return {"status": "ok", "query_type": query_type, "result": result}
+            index = self._structure_index()
+            if isinstance(result, list):
+                result = {'rows': result}
+            for row in result.get('rows', []):
+                parent = row.get('parent_module') or module_name
+                instance = row.get('instance_name')
+                row['source_path'] = row.get('source_path') or row.get('instance_path') or row.get('module_path')
+                paths = [path for path, target in index.hierarchy.items() if target['module'] == parent]
+                row['hierarchy_paths'] = ['.'.join(p for p in (path, instance) if p) for path in paths]
+                if len(row['hierarchy_paths']) == 1:
+                    row['hierarchy_path'] = row['hierarchy_paths'][0]
+                if instance:
+                    declaration = next((inst for inst in index.modules.get(parent, {}).get('instances', [])
+                                        if inst['name'] == instance), None)
+                    if declaration:
+                        row['normalized_connections'] = index.connections(parent, declaration)
+                        row['resolution_status'] = declaration['resolution_status']
+            return {"status": "ok", "query_type": query_type, "result": result,
+                    "structure_revision": index.revision, "diagnostics": index.diagnostics,
+                    "structure_source": "candidate_overlay" if candidate_overlay else "accepted_kg"}
         except Exception as exc:  # noqa: BLE001
             return {"status": "error", "query_type": query_type, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -2967,8 +2805,9 @@ class RepoReActTools:
             output_dir=self.state.input.debug_workdir,
             planner_module_name=self.state.input.module_name,
             runtime_top_module=self.state.input.top_module or self.state.input.module_name,
-            kg_service=self.state.kg_service,
+            kg_service=None if self.state.evidence_revision.get("candidate_id") else self.state.kg_service,
             kg_hop_depth=self.state.input.kg_hop_depth,
+            rtl_root=self.state.input.rtl_root,
         )
         path = self.state.input.debug_workdir / "trace_report.json"
         path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -2988,8 +2827,9 @@ class RepoReActTools:
                 output_dir=self.state.input.debug_workdir,
                 planner_module_name=self.state.input.module_name,
                 runtime_top_module=self.state.input.top_module or self.state.input.module_name,
-                kg_service=self.state.kg_service,
+                kg_service=None if self.state.evidence_revision.get("candidate_id") else self.state.kg_service,
                 kg_hop_depth=self.state.input.kg_hop_depth,
+                rtl_root=self.state.input.rtl_root,
             )
         except Exception as exc:  # noqa: BLE001
             if self.state.logger is not None:
@@ -3023,6 +2863,7 @@ class RepoReActTools:
             "top_diagnosis": (report.get("diagnostic_narrative") or [None])[0],
             "fail_outputs": report.get("fail_outputs"),
             "suspect_blocks": (report.get("suspect_blocks") or [])[:8],
+            "dependency_traces": [{k: t.get(k) for k in ("module", "signal", "hierarchy_path", "revision", "stop_reason", "next_frontier", "editable_rtl_blocks")} for t in report.get("dependency_traces", [])[:3]],
             "timing_hints": report.get("timing_hints"),
             "alignment_diagnosis": report.get("alignment_diagnosis"),
             "value_backtrace_summary": [
@@ -3057,6 +2898,12 @@ class RepoReActTools:
         signals: list[str] | None = None,
         time_window: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
+        result = self._run_check_raw(mode, module_name, signals, time_window)
+        if self.state.input.diagnosis_policy == 'kg_guided':
+            result['investigation'] = self.ensure_signal_investigation()
+        return result
+
+    def _run_check_raw(self, mode, module_name=None, signals=None, time_window=None):
         del module_name
         if mode == "wave_window":
             return {"status": "unsupported_in_v1", "mode": mode}
@@ -3075,7 +2922,10 @@ class RepoReActTools:
         if mode in {"module_sim", "top_sim"}:
             if mode == "module_sim" and self.state.input.repair_scope == "repo":
                 mode = "top_sim"
+            (self.state.input.debug_workdir / 'wave.vcd').unlink(missing_ok=True)
             is_pass, mismatch_count, sim_output = self._review_current()
+            from zerorepo.rtl_impl.debug_agent.investigation import dynamic_evidence_available
+            self.state.dynamic_evidence_available = dynamic_evidence_available(sim_output, self.state.input.debug_workdir / 'wave.vcd')
             sim_path = self.state.input.debug_workdir / "debug_sim_output.json"
             sim_path.write_text(sim_output, encoding="utf-8")
             first_fail = _extract_first_fail_time(sim_output)

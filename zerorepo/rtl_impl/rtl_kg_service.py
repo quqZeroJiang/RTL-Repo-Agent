@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact, unpack_artifact
 
 import hashlib
 import json
@@ -30,6 +31,7 @@ _NODE_PATTERN = re.compile(
 )
 _RTL_ATTR_PREFIX = r"(?:\(\*.*?\*\)\s*)*"
 _KG_SCHEMA_VERSION = "module_anchor_planning_v1"
+_STRUCTURE_SCHEMA_VERSION = 'ast_wiring_v2'
 
 
 def _strip_code_fences(text: str) -> str:
@@ -178,6 +180,7 @@ class RTLKgService:
                 "kg_root": str(self.kg_root),
                 "initialized": True,
                 "kg_schema_version": _KG_SCHEMA_VERSION,
+                "structure_schema_version": _STRUCTURE_SCHEMA_VERSION,
             }
         )
 
@@ -193,6 +196,12 @@ class RTLKgService:
             filter_to_planned_skeleton=filter_to_planned_skeleton,
         )
         ingest_stats = self._ingestor.ingest(nodes=nodes, edges=edges, mode="full", repo_uid=self.repo_uid)
+        # Structural rebuilds replace the partition. Restore the lightweight
+        # planning projection instead of requiring planning/code generation again.
+        if self.planning_projection_path.is_file():
+            projection = read_artifact(self.planning_projection_path)
+            if projection.get('repo_uid') == self.repo_uid:
+                self.upsert_planning_projection(projection.get('nodes', []), projection.get('edges', []))
         payload = {
             "stage": stage,
             "repo_uid": self.repo_uid,
@@ -233,6 +242,7 @@ class RTLKgService:
             "edges": len(edges),
             "ingest_stats": ingest_stats or {},
             "changed_paths": list(changed_paths or []),
+            "structure_schema_version": _STRUCTURE_SCHEMA_VERSION,
             "filter_to_planned_skeleton": filter_to_planned_skeleton,
         }
         self._append_manifest(payload)
@@ -526,7 +536,7 @@ class RTLKgService:
         planning_edges: List[Dict[str, Any]] = []
         if self.planning_projection_path.exists():
             try:
-                projection = json.loads(self.planning_projection_path.read_text(encoding="utf-8"))
+                projection = read_artifact(self.planning_projection_path)
                 if projection.get("repo_uid") == self.repo_uid:
                     planning_nodes = list(projection.get("nodes") or [])
                     planning_edges = list(projection.get("edges") or [])
@@ -1178,7 +1188,7 @@ class RTLKgService:
             return {}
         try:
             with open(self.state_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+                data = unpack_artifact(json.load(f))
             return data if isinstance(data, dict) else {}
         except Exception:
             return {}
@@ -1188,7 +1198,7 @@ class RTLKgService:
         if self.manifest_path.exists():
             try:
                 with open(self.manifest_path, "r", encoding="utf-8") as f:
-                    payload = json.load(f)
+                    payload = unpack_artifact(json.load(f))
             except Exception:
                 payload = {"events": []}
         payload.setdefault("events", []).append(event)

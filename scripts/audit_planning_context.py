@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 from zerorepo.rtl_impl.module_planner.agents import Stage2Agent, Stage3Agent
 from zerorepo.rtl_impl.module_planner.module_organizer import build_stage2_planning_input
 from zerorepo.rtl_impl.module_planner.schemas import (
@@ -38,7 +39,7 @@ def encode(value):
 def audit_case(root):
     root = Path(root).resolve()
     def read(cls, path):
-        return cls.model_validate_json((root / "plan" / path).read_text())
+        return cls.model_validate(read_artifact(root / "plan" / path))
     stage1 = read(Stage1ContractsArtifact, "stage1/contracts.json")
     decomposition = read(Stage2DecompositionArtifact, "stage2/stage2_decomposition.json")
     modules = read(ModuleOrganizationArtifact, "stage2/modules.json")
@@ -83,8 +84,7 @@ def audit_case(root):
 
         def capture_design(session, **kw):
             module = kw["module"]
-            export = ModuleSkeletonExport.model_validate_json(
-                (root / "plan/stage3/modules" / module / "skeleton.json").read_text())
+            export = ModuleSkeletonExport.model_validate(read_artifact(root / "plan/stage3/modules" / module / "skeleton.json"))
             context = kw["context"]
             view = design_context(context, {"full": True})
             fixed = len(session.agent.system_role) + len(kw["prompt"]) + len("\nINPUT:\n")
@@ -122,7 +122,7 @@ def audit_case(root):
         for key, field in (("before_chars", "before_initial_chars"), ("after_chars", "after_initial_chars"))}
     generation_tasks = []
     for path in sorted((root / "plan/stage4/modules").glob("*/plan.json")):
-        for task in json.loads(path.read_text())["subtasks"]:
+        for task in read_artifact(path)["subtasks"]:
             task.pop("timing_obligation_ids", None)
             task.pop("logical_value_tags", None)
             generation_tasks.append({"module": path.parent.name, "task": task["id"],
@@ -135,7 +135,7 @@ def audit_case(root):
         "totals": {key: sum(task[key] for task in generation_tasks)
             for key in ("before_pretty_chars", "compact_only_chars", "after_shared_chars")}}
     metrics = root / "plan/metrics.json"
-    result["historical_actual_usage"] = json.loads(metrics.read_text()) if metrics.exists() else None
+    result["historical_actual_usage"] = read_artifact(metrics) if metrics.exists() else None
     return result
 
 

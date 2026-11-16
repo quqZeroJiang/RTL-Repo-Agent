@@ -87,6 +87,24 @@ class ArtifactLayout:
     def stage5_contracts(self, module: str) -> Path:
         return self.case_root / "generate/metadata/contracts" / f"{module}.json"
 
+    def generation_contract_bundle(self, module: str) -> Path:
+        return self.case_root / "generate/state/expected_contracts" / f"{module}.json"
+
+    def contract_refinement(self, module: str) -> Path:
+        return self.case_root / "generate/state/contract_refinement" / module
+
+    def composition_plan(self, module: str) -> Path:
+        return self.case_root / "generate/metadata/composition" / f"{module}.json"
+
+    def contract_checks(self, module: str) -> Path:
+        return self.case_root / "generate/metadata/contract_checks" / f"{module}.json"
+
+    def contract_summary(self) -> Path:
+        return self.case_root / "generate/metadata/contract_summary.json"
+
+    def contract_traces(self, module: str) -> Path:
+        return self.case_root / "generate/traces/contract_checks" / module
+
     def merge_inputs(self, module: str) -> Path:
         return self.case_root / "generate/state/merge_inputs" / f"{module}.json"
 

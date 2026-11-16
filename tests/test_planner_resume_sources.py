@@ -1,5 +1,6 @@
 """Generation output cannot invalidate its inputs or erase an accepted bundle."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import copy
 import json
@@ -139,11 +140,11 @@ def test_true_source_changes_and_source_checksum_fail_closed(tmp_path, component
         inputs["stage2"]["modules"][0]["role"] = "Changed responsibility"
     elif component == "plan":
         path = ArtifactLayout(output).module(4, Path("toy.json").stem, "plan.json")
-        data = json.loads(path.read_text()); data["subtasks"][0]["constraints"] = ["Changed"]
+        data = read_artifact(path); data["subtasks"][0]["constraints"] = ["Changed"]
         write_artifact_text(path, json.dumps(data))
     else:
         marker = agent._checkpoint_file("toy")
-        data = json.loads(marker.read_text()); data["subtasks"][0]["source_snapshot"]["skeleton"] = "tampered"
+        data = read_artifact(marker); data["subtasks"][0]["source_snapshot"]["skeleton"] = "tampered"
         write_artifact_text(marker, json.dumps(data))
     with pytest.raises(ValueError):
         agent.run_module(task, inputs, "toy", reuse_only=True)
@@ -156,7 +157,7 @@ def test_failed_new_generation_preserves_complete_files_and_resumes_candidate(tm
     paths = [agent._checkpoint_file("toy"), agent._workspace_file("toy"), agent._contracts_file("toy")]
     before = [p.read_bytes() for p in paths]
     plan_path = ArtifactLayout(output).module(4, Path("toy.json").stem, "plan.json")
-    plan = json.loads(plan_path.read_text()); plan["subtasks"][1]["constraints"] = ["New source"]
+    plan = read_artifact(plan_path); plan["subtasks"][1]["constraints"] = ["New source"]
     write_artifact_text(plan_path, json.dumps(plan))
     backend = QueueBackend([payloads[1]])
     original = backend.complete_with_memory
@@ -169,8 +170,8 @@ def test_failed_new_generation_preserves_complete_files_and_resumes_candidate(tm
         return original(**kwargs)
     backend.complete_with_memory = complete
     failed = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output)
-    with pytest.raises(LLMRequestTimeoutError):
-        failed.run_module(task, inputs, "toy")
+    result = failed.run_module(task, inputs, "toy")
+    assert result.status == "failed" and "B3" in result.failed_subtasks
     assert [p.read_bytes() for p in paths] == before
     assert agent._read_checkpoint("toy")["status"] == "completed"
     resumed_backend = QueueBackend([payloads[2]])

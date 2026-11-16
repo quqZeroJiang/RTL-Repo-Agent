@@ -806,6 +806,7 @@ class SystemDebugRunner:
             logger=self.logger,
         )
         repo_input = RepoReActInput(
+            diagnosis_policy=self.config.diagnosis_policy,
             module_name=planner_top_module,
             top_module=runtime_top_module,
             repair_scope="repo",
@@ -859,9 +860,27 @@ class SystemDebugRunner:
                                 contract_json=contract_json, verify_script=verify_script,
                                 memory_snapshot_sha256=self.config.memory_snapshot_sha256,
                                 memory_profile_sha256=self.config.memory_profile_sha256)
+        runner = CodexDebugRunner(
+            codex_bin=self.config.codex_bin,
+            profile=self.config.codex_profile,
+            model=self.config.codex_model,
+            llm_config=(self.config.openai_config or load_openai_config()) if self.config.codex_use_llm_config else None,
+            timeout=self.config.codex_timeout,
+            multi_agent=self.config.codex_multi_agent,
+            logger=self.logger,
+        )
+        provider_binding = None
+        if self.config.codex_use_llm_config:
+            _, _, base_config, profile_config = runner.profile_layers()
+            effective = runner._merge_config(base_config, profile_config)
+            provider_binding = runner._provider_binding(effective)
+            if self.logger:
+                provider = effective["model_providers"][effective["model_provider"]]
+                self.logger.info("[codex_debug] Shared LLM: model=%s, base_url=%s, wire_api=%s",
+                                 effective["model"], provider["base_url"], provider["wire_api"])
         history = DebugHistory(workdir, self.logger, private_root=private_root, task_root=task_root,
                                archive_root=workdir.parent / "state" / "history")
-        restored = history.select(binding, generated_dir)
+        restored = history.select(binding, generated_dir, provider_binding=provider_binding)
         spec_root.mkdir(parents=True, exist_ok=True)
         merged_root.mkdir(parents=True, exist_ok=True)
         private_root.mkdir(parents=True, exist_ok=True)
@@ -869,10 +888,15 @@ class SystemDebugRunner:
             self._copy_rtl_tree(generated_dir, merged_root)
 
         copied_specs: list[Path] = []
+        seen_specs: set[str] = set()
         for index, raw_path in enumerate(raw_spec_paths):
             source = Path(str(raw_path))
             if not source.is_file():
                 continue
+            content = source.read_text(encoding='utf-8').rstrip() + '\n'
+            if not restored and content in seen_specs:
+                continue
+            seen_specs.add(content)
             name = source.name
             target = spec_root / name
             if target.exists() and not restored:
@@ -881,9 +905,10 @@ class SystemDebugRunner:
                 shutil.copyfile(source, target)
             copied_specs.append(target)
         inline_spec = spec_root / "initial_spec.md"
-        if not restored:
+        inline_content = spec_text.rstrip() + '\n'
+        if not restored and inline_content not in seen_specs:
             inline_spec.write_text(spec_text.rstrip() + "\n", encoding="utf-8")
-        if inline_spec not in copied_specs:
+        if inline_spec.is_file() and inline_spec not in copied_specs:
             copied_specs.append(inline_spec)
 
         top_rtl = self._select_top_rtl(merged_root, runtime_top_module)
@@ -903,6 +928,7 @@ class SystemDebugRunner:
             planning_projection_path=planning_projection,
         )
         descriptor = CodexDebugRunDescriptor(
+            diagnosis_policy=self.config.diagnosis_policy,
             run_id=f"{runtime_top_module}-{uuid.uuid4().hex[:12]}",
             outer_run_id=self.config.outer_run_id,
             case_id=self.config.case_id,
@@ -924,37 +950,31 @@ class SystemDebugRunner:
             initial_sim_output=sim_output,
             initial_wave_path=(workdir / "wave.vcd") if (workdir / "wave.vcd").is_file() else None,
             initial_mismatch_count=int(mismatch_count),
-            max_validation_trials=int(self.config.max_trials),
+            max_validation_trials=min(30, int(self.config.max_trials)),
             kg=kg_config,
         )
         if restored:
             previous = CodexDebugRunDescriptor.model_validate(restored["descriptor"])
             state = json.loads((private_root / "session_state.json").read_text())
             used = int(state["counters"]["validation_trials"])
+            from zerorepo.rtl_impl.codex_debug.policy import run_budget
             descriptor = previous.model_copy(update={
                 "codex_session_id": restored["runtime"]["session_id"],
                 "codex_episode": int(restored["runtime"]["episode"]) + 1,
                 "validation_trial_offset": used,
-                "max_validation_trials": used + int(self.config.max_trials), "kg": kg_config,
+                "max_validation_trials": run_budget(previous, state), "kg": kg_config,
+                "diagnosis_policy": self.config.diagnosis_policy,
             })
         launch_id = uuid.uuid4().hex
         launch = {"launch_id": launch_id, "run_id": descriptor.run_id,
                   "validation_trial_offset": descriptor.validation_trial_offset,
                   "validation_limit": descriptor.max_validation_trials,
-                  "validation_allowance": int(self.config.max_trials)}
+                  "validation_allowance": max(0, descriptor.max_validation_trials - descriptor.validation_trial_offset)}
         atomic_write_json(private_root / "launches" / f"{launch_id}.json", launch)
         atomic_write_json(private_root / "run_record.json", {"run_id": descriptor.run_id, "binding": binding, **launch})
         if self.logger:
-            self.logger.info("[codex_debug] New invocation allowance %s; cumulative validations %s -> limit %s",
-                self.config.max_trials, descriptor.validation_trial_offset, descriptor.max_validation_trials)
-        runner = CodexDebugRunner(
-            codex_bin=self.config.codex_bin,
-            profile=self.config.codex_profile,
-            model=self.config.codex_model,
-            timeout=self.config.codex_timeout,
-            multi_agent=self.config.codex_multi_agent,
-            logger=self.logger,
-        )
+            self.logger.info("[codex_debug] Cumulative patch candidate validations %s/%s; remaining %s (resume does not add budget)",
+                descriptor.validation_trial_offset, descriptor.max_validation_trials, launch['validation_allowance'])
         result = runner.run(descriptor)
         atomic_write_json(private_root / "run_result.json", result.model_dump(mode="json"))
         atomic_write_json(workdir.parent / "reports" / "latest_debug_result.json", {

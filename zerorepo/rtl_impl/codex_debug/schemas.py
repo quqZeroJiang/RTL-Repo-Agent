@@ -56,6 +56,7 @@ class CodexDebugRunDescriptor(BaseModel):
     codex_session_id: str = ""
     codex_episode: int = Field(default=1, ge=1)
     kg_hop_depth: int = Field(default=3, ge=1)
+    diagnosis_policy: Literal["free", "kg_guided"] = "free"
     kg: KgRunConfig = Field(default_factory=KgRunConfig)
     verification_backend: Literal['trusted_case','custom_hdl']='trusted_case'
     verification_spec: dict[str,Any]=Field(default_factory=dict)

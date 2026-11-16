@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact, unpack_artifact, storage_enabled
 
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout
 
@@ -13,6 +14,7 @@ from ..schemas import (
     ModuleSkeletonExport,
     PlannerTaskInput,
     QualityReport,
+    SourceEvidence,
     SourceRefs,
     Stage2RepoSkeletonArtifact,
     Stage3ModuleSkeletonArtifact,
@@ -27,7 +29,7 @@ from ..prompts import stage3_design
 from pydantic import ValidationError
 from .base import BaseStageAgent, model_dump, validate_model
 from .global_defines import is_define_only_module
-from ..utils.responsibility_planning import module_context, refinement_issues, ordered_blocks
+from ..utils.responsibility_planning import module_context, refinement_issues, ordered_blocks, ledger_errors
 
 
 class Stage3Agent(BaseStageAgent):
@@ -56,6 +58,61 @@ class Stage3Agent(BaseStageAgent):
 
     def run(self, task_input: Any, partial_artifacts: Dict[str, Any]) -> Stage3ModuleSkeletonArtifact:
         return self.run_incremental(task_input, partial_artifacts)
+
+    def _bind_evidence_requests(self, requests, *, registry, allowed_ids, module):
+        """Validate a source-only batch before publishing any of its additions.
+
+        Revalidation and response replay may submit the same requests again.
+        Existing associations are no-ops, and multiple requests for a RU are
+        combined on a private ledger so a bad later request cannot leak edits.
+        """
+        if not requests:
+            return False, []
+        staged = self._refinement_decomposition.model_copy(deep=True)
+        by_id = {ru.responsibility_id: ru for ru in staged.responsibilities}
+        changed, issues = set(), []
+        for index, request in enumerate(requests):
+            path = f"evidence_binding_requests[{index}]"
+            ru = by_id.get(request.responsibility_id)
+            if ru is None or request.responsibility_id not in allowed_ids:
+                issues.append(ArtifactIssue(path + ".responsibility_id", "invalid_evidence_binding",
+                    "Evidence binding request must name an owned responsibility or applicable constraint",
+                    category="source", module=module, expected={"allowed_responsibility_ids": sorted(allowed_ids)}))
+                continue
+            try:
+                refs = registry.expand(list(dict.fromkeys(request.source_evidence_ids)))
+            except (ValueError, KeyError, TypeError) as exc:
+                issues.append(ArtifactIssue(path + ".source_evidence_ids", "invalid_evidence_binding",
+                    str(exc), category="source", module=module,
+                    expected={"allowed_evidence_ids_from": "evidence_catalog.entries[].id"}))
+                continue
+            for ref in refs:
+                if ref not in [source.model_dump() for source in ru.source_refs]:
+                    ru.source_refs.append(SourceEvidence.model_validate(ref))
+                    changed.add(ru.responsibility_id)
+        if issues:
+            return False, issues
+        if not changed:
+            return False, []
+        errors = ledger_errors(staged, self._refinement_input)
+        if errors:
+            return False, [ArtifactIssue("evidence_binding_requests", "invalid_evidence_binding",
+                "; ".join(errors), category="source", module=module)]
+
+        originals = {ru.responsibility_id: ru for ru in self._refinement_decomposition.responsibilities}
+        before = {identity: originals[identity].source_refs for identity in changed}
+        for identity in changed:
+            originals[identity].source_refs = by_id[identity].source_refs
+        try:
+            callback = getattr(self, "source_update_callback", None)
+            if callback:
+                callback(self._refinement_decomposition)
+        except Exception as exc:
+            for identity, refs in before.items():
+                originals[identity].source_refs = refs
+            # Persistence failures need recovery, not another model proposal.
+            raise RuntimeError("Failed to publish Stage3 evidence bindings") from exc
+        return True, []
 
     def run_incremental(
         self,
@@ -110,35 +167,17 @@ class Stage3Agent(BaseStageAgent):
                 repo_skeleton_ref=f"{repo_skeleton.schema_version}::{module_name}",
                 module_spec_file=str(Path(module_spec_path).resolve()),
             )
-            bound_once = set()
             def validate_design(candidate):
                 try:
                     parsed, schema_issues = model_issues(ModuleSkeletonDraft, candidate)
                     if schema_issues:
                         return None, schema_issues
-                    for request in parsed.evidence_binding_requests:
-                        if request.responsibility_id in bound_once:
-                            raise ValueError(f"Evidence binding already attempted for {request.responsibility_id}")
-                        ru = next((r for r in self._refinement_decomposition.responsibilities
-                                   if r.responsibility_id == request.responsibility_id
-                                   and r.responsibility_id in [*bundle.responsibility_ids, *bundle.applicable_constraint_ids]), None)
-                        if ru is None:
-                            raise ValueError("Evidence binding request must name an owned responsibility")
-                        refs = registry.expand(request.source_evidence_ids)
-                        before = ru.source_refs[:]
-                        from ..schemas import SourceEvidence
-                        for ref in refs:
-                            if ref not in [r.model_dump() for r in ru.source_refs]:
-                                ru.source_refs.append(SourceEvidence.model_validate(ref))
-                        from ..utils.responsibility_planning import ledger_errors
-                        errors = ledger_errors(self._refinement_decomposition, self._refinement_input)
-                        if errors:
-                            ru.source_refs = before
-                            raise ValueError(str(errors))
-                        bound_once.add(ru.responsibility_id)
-                        callback = getattr(self, "source_update_callback", None)
-                        if callback:
-                            callback(self._refinement_decomposition)
+                    changed, binding_issues = self._bind_evidence_requests(parsed.evidence_binding_requests,
+                        registry=registry, allowed_ids={*bundle.responsibility_ids, *bundle.applicable_constraint_ids},
+                        module=module_name)
+                    if binding_issues:
+                        return None, binding_issues
+                    if changed:
                         # The source-only update changes the trusted node input.
                         # Carry its current candidate to the new fingerprint so
                         # an interrupted next request resumes the same entities.
@@ -205,7 +244,7 @@ class Stage3Agent(BaseStageAgent):
                 from .base import StageGenerationError
                 raise StageGenerationError(f"Stage3 {module_name} needs_repair: " + "; ".join(i.message for i in result.issues))
             export = result.artifact
-            doc_text = render_skeleton(export)
+            doc_text = render_skeleton(export, compact=storage_enabled(self.output_root / "run.json"))
             registry.save(self.output_root)
             spec_context_result = spec_context_view(registry, module_context(self._refinement_decomposition, module_name), export)
 
@@ -513,9 +552,9 @@ class Stage3Agent(BaseStageAgent):
             return False
         try:
             with open(export_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             export = validate_model(ModuleSkeletonExport, payload)
-            canonical = render_skeleton(export)
+            canonical = render_skeleton(export, compact=storage_enabled(self.output_root / "run.json"))
             if not doc_path.exists() or doc_path.read_text(encoding="utf-8") != canonical:
                 from ..utils.artifact_store import atomic_write_text
                 atomic_write_text(doc_path, canonical)
@@ -529,7 +568,7 @@ class Stage3Agent(BaseStageAgent):
                 registry = EvidenceRegistry(self._refinement_input)
                 view = spec_context_view(registry, context, export)
                 context_path = self._resolve_stage3_path(record.spec_context_file)
-                if not context_path.is_file() or json.loads(context_path.read_text()) != view.model_dump():
+                if not context_path.is_file() or read_artifact(context_path) != view.model_dump():
                     from ..utils.artifact_store import atomic_write_json
                     atomic_write_json(context_path, view.model_dump())
             except (OSError, ValueError):

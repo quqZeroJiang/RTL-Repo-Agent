@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 from zerorepo.rtl_impl.module_planner.schemas import ModuleSkeletonExport
 from zerorepo.rtl_impl.module_planner.utils.artifact_store import atomic_write_json, atomic_write_text
 from zerorepo.rtl_impl.module_planner.utils.evidence import EvidenceRegistry
@@ -23,8 +24,8 @@ def replay(source, output):
     source, output = Path(source).resolve(), Path(output).resolve()
     if source == output or source in output.parents or output in source.parents:
         raise ValueError('Use a separate replay directory; captured runs remain unchanged')
-    decomposition = Stage2DecompositionArtifact.model_validate_json((source/'plan/stage2/stage2_decomposition.json').read_text())
-    modules = ModuleOrganizationArtifact.model_validate_json((source/'plan/stage2/modules.json').read_text())
+    decomposition = Stage2DecompositionArtifact.model_validate(read_artifact(source/'plan/stage2/stage2_decomposition.json'))
+    modules = ModuleOrganizationArtifact.model_validate(read_artifact(source/'plan/stage2/modules.json'))
     sources = sorted({r.source_file for ru in decomposition.responsibilities for r in ru.source_refs})
     task = PlannerTaskInput(task_id=source.name, spec_md_files=sources)
     planning_input = build_stage2_planning_input_from_task(task_input=task)
@@ -35,7 +36,7 @@ def replay(source, output):
         name = path.parent.name
         record = {'module':name, 'captured_export_fingerprint':fingerprint(path.read_text())}
         try:
-            export = ModuleSkeletonExport.model_validate_json(path.read_text())
+            export = ModuleSkeletonExport.model_validate(read_artifact(path))
             draft = {'module_frame':export.module_frame,
                 'structural_blocks':[b.model_dump(exclude={'placeholder'}) for b in export.structural_blocks],
                 'module_behavior':export.module_behavior.model_dump(), 'decision_ledger':export.decision_ledger.model_dump(),

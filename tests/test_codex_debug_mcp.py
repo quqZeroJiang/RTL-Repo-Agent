@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -127,8 +128,12 @@ def test_mcp_exposes_only_the_task_scoped_codex_debug_tools() -> None:
         "read_module_semantics",
         "query_rtl_kg",
         "trace_signal_cause",
+        "get_signal_investigation",
+        "record_debug_hypothesis",
         "list_vcd_signals",
         "probe_vcd",
+        "read_wave_observation",
+        "read_debug_evidence",
         "run_check",
         "validate_rtl_changes",
         "get_debug_status",
@@ -182,6 +187,43 @@ def test_codex_can_rollback_a_validated_candidate(debug_session: CodexDebugSessi
     assert rolled_back["status"] == "rolled_back"
     assert rtl_path.read_text(encoding="utf-8") == EDITED_RTL
     assert debug_session.get_debug_status()["phase"] == "clean_accepted"
+
+
+def test_investigation_is_revision_bound_and_rollback_restores_baseline(debug_session):
+    baseline = debug_session.trace_signal_cause('top', 'out', time=10)
+    identifier = baseline['investigation_id']
+    assert debug_session.get_signal_investigation(identifier)['stale'] is False
+    (debug_session.merged_root / 'top.v').write_text(EDITED_RTL)
+    assert debug_session.get_signal_investigation(identifier)['stale'] is True
+    assert debug_session.trace_signal_cause('top', 'out')['status'] == 'dirty_workspace_requires_validation'
+    candidate = debug_session.validate_rtl_changes('evaluate')
+    overlay = debug_session.query_rtl_kg('signal_drivers', 'top', 'out')
+    assert overlay['structure_source'] == 'candidate_overlay'
+    assert overlay['kg_revision']['stale_for_candidate'] is False
+    assert debug_session.trace_signal_cause('top', 'out', investigation_id=identifier)['status'] == 'stale_investigation'
+    trace = debug_session.trace_signal_cause('top', 'out', time=20)
+    candidate_id = trace['investigation_id']
+    assert candidate_id != identifier
+    assert trace['revision']['candidate_id'] == candidate['candidate_id']
+    debug_session.validate_rtl_changes('rollback', candidate['candidate_id'])
+    assert debug_session.get_debug_status()['investigation']['investigation_id'] == identifier
+    assert debug_session.get_signal_investigation(identifier)['stale'] is False
+    assert debug_session.get_signal_investigation(candidate_id)['stale'] is True
+
+
+def test_investigation_survives_restart_without_resetting_trials(debug_session):
+    trace = debug_session.trace_signal_cause('top', 'out')
+    descriptor = debug_session.descriptor
+    reviewer = debug_session.reviewer
+    debug_session.close()
+    restored = CodexDebugSession(descriptor, reviewer=reviewer)
+    try:
+        assert restored.get_debug_status()['investigation']['investigation_id'] == trace['investigation_id']
+        assert restored.get_signal_investigation(trace['investigation_id'])['stale'] is False
+        assert restored.get_signal_investigation('../../secret')['status'] == 'not_found'
+        assert restored.validation_trials == debug_session.validation_trials
+    finally:
+        restored.close()
 
 
 def test_accept_rejects_candidate_changed_after_evaluation(debug_session: CodexDebugSession) -> None:
@@ -488,13 +530,15 @@ def test_codex_multi_agent_and_resume_command_are_explicitly_configured(
     assert resume[-2:] == ["session-123", "continue"]
 
 
+@pytest.mark.parametrize('policy', ['free', 'kg_guided'])
 def test_codex_runner_resumes_same_session_until_accepted_baseline_passes(
     run_descriptor: CodexDebugRunDescriptor,
     monkeypatch: pytest.MonkeyPatch,
+    policy: str,
 ) -> None:
     verifier = run_descriptor.private_root.parent / "verify.py"
     _write_parent_verifier(verifier)
-    descriptor = run_descriptor.model_copy(update={"verify_script": verifier})
+    descriptor = run_descriptor.model_copy(update={"verify_script": verifier, 'diagnosis_policy': policy})
     monkeypatch.setattr(session_module, "check_syntax", lambda *_args, **_kwargs: (True, "lint ok"))
     runner = CodexDebugRunner(timeout=10)
     commands: list[list[str]] = []
@@ -530,6 +574,12 @@ def test_codex_runner_resumes_same_session_until_accepted_baseline_passes(
     assert len(commands) == 2
     assert commands[1][:3] == ["codex", "exec", "resume"]
     assert commands[1][-2] == "session-123"
+    for command in commands:
+        assert ('Graph-guided investigation:' in command[-1]) == (policy == 'kg_guided')
+        if policy == 'kg_guided':
+            assert 'Current investigation:' in command[-1]
+            assert 'investigation_' in command[-1]
+            assert str(descriptor.private_root) not in command[-1]
     status = json.loads((descriptor.private_root / "debug_status.json").read_text(encoding="utf-8"))
     assert status["codex_runtime"] == {
         "session_id": "session-123",
@@ -755,9 +805,33 @@ def test_stdio_server_lists_tools(run_descriptor: CodexDebugRunDescriptor, tmp_p
             cwd=str(Path(__file__).resolve().parents[1]),
         )
         async with stdio_client(params) as (read, write):
-            async with ClientSession(read, write) as client:
+            async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=20)) as client:
                 await client.initialize()
                 response = await client.list_tools()
+                traced = await client.call_tool('trace_signal_cause', {
+                    'module_name': 'top', 'signal_name': 'out', 'mode': 'cone', 'max_depth': 3})
+                assert not traced.isError
+                payload = json.loads(traced.content[0].text)
+                assert payload['investigation_id'].startswith('investigation_')
+                read = await client.call_tool('get_signal_investigation', {
+                    'investigation_id': payload['investigation_id'], 'limit': 1})
+                assert not read.isError
+                investigation = json.loads(read.content[0].text)
+                assert investigation['stale'] is False
+                assert investigation['totals']['nodes'] >= 1
+                assert str(run_descriptor.private_root) not in read.content[0].text
+                hypothesis = await client.call_tool('record_debug_hypothesis', {
+                    'investigation_id': payload['investigation_id'],
+                    'statement': 'The output driver may hold zero', 'predicted_observation': 'out remains zero'})
+                assert not hypothesis.isError
+                hid = json.loads(hypothesis.content[0].text)['hypothesis']['hypothesis_id']
+                probe = await client.call_tool('probe_vcd', {'signals': ['out'], 'time': 10,
+                    'investigation_id': payload['investigation_id'], 'hypothesis_id': hid,
+                    'purpose': 'Inspect the suspected stuck driver', 'detail': 'full'})
+                assert not probe.isError
+                observation = json.loads(probe.content[0].text)
+                assert observation['observation_id'].startswith('observation_')
+                assert observation['hypothesis_linked'] is True
                 return [tool.name for tool in response.tools]
 
     names = asyncio.run(exercise())
@@ -766,8 +840,12 @@ def test_stdio_server_lists_tools(run_descriptor: CodexDebugRunDescriptor, tmp_p
         "read_module_semantics",
         "query_rtl_kg",
         "trace_signal_cause",
+        "get_signal_investigation",
+        "record_debug_hypothesis",
         "list_vcd_signals",
         "probe_vcd",
+        "read_wave_observation",
+        "read_debug_evidence",
         "run_check",
         "validate_rtl_changes",
         "get_debug_status",

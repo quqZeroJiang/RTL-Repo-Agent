@@ -201,7 +201,7 @@ def test_live_thread_id_is_durable_before_episode_finishes(run_descriptor, monke
     assert json.loads(descriptor_path.read_text())["codex_session_id"] == "live-session"
 
 
-def test_each_system_invocation_grants_30_more_with_cumulative_history(tmp_path,monkeypatch):
+def test_system_invocations_keep_one_cumulative_budget(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from zerorepo.rtl_impl.debug_agent.system_debug_runner import SystemDebugRunner
     from zerorepo.rtl_impl.debug_agent.debug_runner import RtlDebugConfig
@@ -211,7 +211,7 @@ def test_each_system_invocation_grants_30_more_with_cumulative_history(tmp_path,
     spec=tmp_path/'source.md';spec.write_text('top specification\n')
     verifier=tmp_path/'oracle/verify.py';verifier.parent.mkdir()
     verifier.write_text('def verify_system(path): return False, "FAIL"\n')
-    descriptors=[];totals=[30,44,74]
+    descriptors=[];totals=[30,30,30]
     def fake_run(self,descriptor,**kwargs):
         descriptors.append(descriptor)
         session=CodexDebugSession(descriptor,reviewer=FakeReviewer(descriptor.debug_workdir))
@@ -229,21 +229,23 @@ def test_each_system_invocation_grants_30_more_with_cumulative_history(tmp_path,
     runner=SystemDebugRunner(config=RtlDebugConfig(max_trials=30),workspace_root=tmp_path/'workspace',output_root=tmp_path/'outputs')
     used=[]
     for _ in range(3):
-        _,trials=runner._run_codex_debug(planner_top_module='top',runtime_top_module='top',task=SimpleNamespace(spec_md_files=[str(spec)]),
+        _,trials=runner._run_codex_debug(planner_top_module='top',runtime_top_module='top',task=SimpleNamespace(spec_md_files=[str(spec),str(spec)]),
             spec_text='top specification',contract_json='{}',workdir=workdir,generated_dir=generated,
             verify_script=verifier,sim_output='Summary:\n  system_verify: FAIL\n',mismatch_count=1)
         used.append(trials)
-    assert used==[30,14,30]
-    assert [(d.validation_trial_offset,d.max_validation_trials) for d in descriptors]==[(0,30),(30,60),(44,74)]
+    assert used==[30,0,0]
+    assert [(d.validation_trial_offset,d.max_validation_trials) for d in descriptors]==[(0,30),(30,30),(30,30)]
     assert len({d.run_id for d in descriptors})==1
     assert [d.codex_episode for d in descriptors]==[1,2,3]
     assert descriptors[-1].codex_session_id=='same-session'
     private=workdir.parent/'state/codex_private'
-    assert json.loads((private/'session_state.json').read_text())['counters']['validation_trials']==74
+    assert json.loads((private/'session_state.json').read_text())['counters']['validation_trials']==30
     status=json.loads((private/'debug_status.json').read_text())
-    assert status['budgets']['validation_trials_this_launch']==30
+    assert status['budgets']['validation_trials_this_launch']==0
     assert status['budgets']['remaining_validation_trials']==0
     assert len(list((private/'launches').glob('*.json')))==3
+    assert [p.name for p in descriptors[0].spec_root.iterdir()] == ['source.md']
+    assert set(p.name for p in descriptors[0].task_root.iterdir()) == {'spec', 'merged'}
     assert (private/'codex_home/sessions/rollout-same-session.jsonl').read_text().count('episode')==3
 
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout, LAYOUT_VERSION
 from zerorepo.rtl_impl.module_planner import PlannerRunner
@@ -30,12 +31,12 @@ from zerorepo.rtl_impl.module_planner.utils.stage5_store import Stage5Store
 def recover(output, module, *, apply=False):
     """Verify the active immutable bundle and optionally restore public aliases."""
     layout = ArtifactLayout(Path(output).resolve())
-    run = json.loads((layout.case_root / 'run.json').read_text())
+    run = read_artifact(layout.case_root / 'run.json')
     if run.get('layout_version') != LAYOUT_VERSION:
         raise ValueError('Recovery requires the current RTL case layout')
 
     def read(model, name):
-        return model.model_validate_json(layout.artifact(name).read_text())
+        return model.model_validate(read_artifact(layout.artifact(name)))
 
     stage1 = read(Stage1ContractsArtifact, 'contracts.json')
     task = PlannerTaskInput(task_id=stage1.task_id, spec_md_files=stage1.fact_ledger.source_files)
@@ -51,7 +52,7 @@ def recover(output, module, *, apply=False):
     # Legacy derived text_grounding is compacted on disk. The original gate
     # fingerprint binds that projection; its authoritative RU/state contents
     # are rechecked above and against every source snapshot below.
-    committed_gate = json.loads(layout.artifact('planning_gate_report.json').read_text())
+    committed_gate = read_artifact(layout.artifact('planning_gate_report.json'))
     if committed_gate.get('status') != 'passed':
         raise ValueError('No committed successful planning gate')
     expected = canonical_fingerprint({
@@ -59,7 +60,7 @@ def recover(output, module, *, apply=False):
         'planning_bodies': artifact_content(layout.case_root, stage3, stage4),
         'repair_policy': REPAIR_POLICY_VERSION, 'pipeline_policy': PlannerRunner.PIPELINE_POLICY_VERSION,
     })
-    marker = json.loads(layout.stage5_checkpoint(module).read_text())
+    marker = read_artifact(layout.stage5_checkpoint(module))
     if marker.get('module') != module or marker.get('status') != 'completed':
         raise ValueError('Recovery requires a completed checkpoint for the requested module')
     if marker.get('task_id') != task.task_id or marker.get('input_fingerprint') != expected:
@@ -67,7 +68,7 @@ def recover(output, module, *, apply=False):
     store = Stage5Store(layout.case_root)
     store.validate(marker)
     plan_ref = next(r for r in stage4.module_plan_files if r.module == module)
-    plan = ModulePlanArtifact.model_validate_json(layout.resolve(plan_ref.plan_file).read_text())
+    plan = ModulePlanArtifact.model_validate(read_artifact(layout.resolve(plan_ref.plan_file)))
     skeleton_ref = next(r for r in stage3.module_records if r.module == module)
     document_hash = fingerprint(layout.resolve(skeleton_ref.export_file).read_text())
     refinement = module_context(decomposition, module)

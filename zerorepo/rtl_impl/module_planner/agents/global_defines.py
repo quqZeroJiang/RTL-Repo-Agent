@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout, artifact_path, artifact_dir
 
@@ -181,7 +182,7 @@ def write_global_defines_manifest(
     existing: dict[str, Any] = {"schema_version": "global_defines_manifest_v1", "global_define_files": []}
     if manifest_path.exists():
         try:
-            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            existing = read_artifact(manifest_path)
         except Exception:
             existing = {"schema_version": "global_defines_manifest_v1", "global_define_files": []}
     by_name = {
@@ -205,7 +206,7 @@ def read_global_defines_manifest(workspace_root: Path) -> dict[str, Any]:
     if not path.exists():
         return {"schema_version": "global_defines_manifest_v1", "global_define_files": []}
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj = read_artifact(path)
     except Exception:
         return {"schema_version": "global_defines_manifest_v1", "global_define_files": []}
     if not isinstance(obj, dict):

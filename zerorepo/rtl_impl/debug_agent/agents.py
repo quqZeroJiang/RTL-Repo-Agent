@@ -6,6 +6,7 @@ from typing import Any
 
 from agentscope.agent import ReActAgent
 from agentscope.tool import ToolResponse
+from agentscope.message import Msg
 
 
 class SafeReActAgent(ReActAgent):
@@ -16,6 +17,15 @@ class SafeReActAgent(ReActAgent):
     which then raises a validation error. This subclass coerces to a string so
     the agent can always terminate cleanly.
     """
+
+    async def _acting(self, tool_call):
+        predicate = getattr(self, "verified_goal_reached", None)
+        if callable(predicate) and predicate():
+            return Msg(self.name, "The independent verifier completed this task's goal.", "assistant")
+        response = await super()._acting(tool_call)
+        if response is None and callable(predicate) and predicate():
+            return Msg(self.name, "The independent verifier completed this task's goal.", "assistant")
+        return response
 
     def generate_response(self, response: str, **kwargs: Any) -> ToolResponse:  # type: ignore[override]
         """Finish the conversation with a plain string response."""

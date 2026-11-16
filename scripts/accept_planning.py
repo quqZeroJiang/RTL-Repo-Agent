@@ -11,6 +11,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 from zerorepo.rpg_gen.base.llm_client import LLMConfig
 from zerorepo.rtl_impl.module_planner import PlannerRunner
 from zerorepo.rtl_impl.module_planner.schemas import PlannerTaskInput
@@ -52,13 +53,13 @@ def main():
         'functional_correctness_proven': False}
     try:
         runner.run(task, resume=args.resume, end_stage='stage4')
-        first_metrics = json.loads((root/'plan/metrics.json').read_text())
+        first_metrics = read_artifact(root/'plan/metrics.json')
         result['initial_run_metrics'] = first_metrics
-        gate = json.loads((root/'plan/stage4/planning_gate_report.json').read_text())
+        gate = read_artifact(root/'plan/stage4/planning_gate_report.json')
         if gate['status'] != 'passed':
             raise ValueError('Stage4 returned without a passed planning gate')
         runner.run(task, resume=True, end_stage='stage4')
-        reuse = json.loads((root/'plan/metrics.json').read_text())
+        reuse = read_artifact(root/'plan/metrics.json')
         if reuse['api_attempts'] != first_metrics['api_attempts']:
             raise ValueError('Acceptance resume unexpectedly invoked the model')
         result.update(status='passed', resume_verification='passed', traceability_counts=gate['counts'])
@@ -68,7 +69,7 @@ def main():
     result['elapsed_seconds'] = time.monotonic() - started
     for name, path in [('metrics', 'plan/metrics.json'), ('gate', 'plan/stage4/planning_gate_report.json')]:
         if (root / path).exists():
-            result[name] = json.loads((root / path).read_text())
+            result[name] = read_artifact(root / path)
     atomic_write_json(root / 'acceptance_report.json', result)
     print(json.dumps({'case':case, 'status':result['status'], 'report':str(root/'acceptance_report.json')}, ensure_ascii=False))
     return 0 if result['status'] == 'passed' else 1

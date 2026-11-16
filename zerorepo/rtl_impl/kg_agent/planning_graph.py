@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import hashlib
 import json
@@ -362,7 +363,7 @@ class PlanningGraphWriter:
 
     @staticmethod
     def _read_json(path: Path) -> Dict[str, Any]:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return read_artifact(path)
 
     @staticmethod
     def _node_map(projection: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -563,9 +564,7 @@ class PlanningContextRetriever:
         if not artifact:
             return
         try:
-            context[f"{key}_artifact"] = json.loads(
-                (self.output_root / artifact).read_text(encoding="utf-8")
-            )
+            context[f"{key}_artifact"] = read_artifact(self.output_root / artifact)
         except Exception:
             return
 
@@ -581,7 +580,7 @@ class PlanningContextRetriever:
                 continue
             path = self.output_root / artifact
             try:
-                data = cache.setdefault(artifact, json.loads(path.read_text(encoding="utf-8")))
+                data = cache.setdefault(artifact, read_artifact(path))
             except Exception:
                 continue
             local_ref = str(relation.get("local_ref") or "")

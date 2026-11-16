@@ -1,5 +1,6 @@
 """Typed obligations, transactional patches and interrupted Stage3 recovery."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import copy
 import json
@@ -26,7 +27,7 @@ def planned(tmp_path_factory):
     # parser/adapter, not the native Stage3 execution path.
     from test_rtl_module_planner import make_stage3_module_skeleton_doc
     from zerorepo.rtl_impl.module_planner.schemas import ModuleSkeletonExport
-    export = ModuleSkeletonExport.model_validate_json((runner.output_root / record.export_file).read_text())
+    export = ModuleSkeletonExport.model_validate(read_artifact(runner.output_root / record.export_file))
     entries = [o.model_dump() for o in export.behavioral_obligations if o.behavior_kind != "integration"]
     for entry in entries:
         entry["source_refs"] = entry["source_refs"][:1]
@@ -258,7 +259,7 @@ def test_timeout_resume_keeps_parseable_candidate_then_repairs_only_fields(plann
     with pytest.raises(LLMRequestTimeoutError):
         agent._invoke_local_repair(prompt="same source prompt", images=[], adapter=factory())
     checkpoint = next((root / "plan/state/execution").glob("*.json"))
-    state = json.loads(checkpoint.read_text())
+    state = read_artifact(checkpoint)
     assert state["candidate"] == broken
     from zerorepo.rtl_impl.artifact_layout import ArtifactLayout
     from zerorepo.rtl_impl.artifact_retention import ArtifactRetention
@@ -271,7 +272,7 @@ def test_timeout_resume_keeps_parseable_candidate_then_repairs_only_fields(plann
     assert result.artifact and not result.issues
     assert len(resumed_backend.calls) == 1
     assert "Repair ONLY" in resumed_backend.calls[0]["user_prompt"]
-    state = json.loads(checkpoint.read_text())
+    state = read_artifact(checkpoint)
     assert state["status"] == "completed"
 
 
@@ -288,7 +289,7 @@ def test_resume_previously_saved_wrapped_array_without_full_regeneration(planned
     with pytest.raises(AssertionError, match="No more queued"):
         agent._invoke_local_repair(prompt="original", images=[], adapter=factory())
     checkpoint = next((root / "plan/state/execution").glob("*.json"))
-    state = json.loads(checkpoint.read_text())
+    state = read_artifact(checkpoint)
     state.pop("checkpoint_fingerprint")
     state["candidate"] = replace_obligations(text, {"obligations": entries})
     checkpoint.write_text(json.dumps({**state, "checkpoint_fingerprint": fingerprint(state)}))

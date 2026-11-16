@@ -170,6 +170,10 @@ def build_merge_initial_prompt(
     return f"""Module: {module_name}
 
 You have received only an index. Start with the smallest useful context, then load more only when the merge needs it.
+read_merge_context supports index_only, task ids for fragment_contracts, and cursor/snapshot pagination.
+If next_cursor is present, continue with that cursor and snapshot; no middle text is omitted.
+Index-only reads do not satisfy required evidence. Resolve shared_values/context_ref and evidence_ref
+in structured reading views before using their values.
 
 Minimum context before generating a draft:
 1. read_merge_context(kind="fragments")      - Stage5 code fragments

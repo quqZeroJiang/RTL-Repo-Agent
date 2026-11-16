@@ -1,5 +1,6 @@
 """Case layout, conservative retention, public manifests and debug publication."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import json
 from pathlib import Path
@@ -38,14 +39,14 @@ def test_two_module_pipeline_layout_and_zero_request_resume(tmp_path, monkeypatc
     assert report(case)['status'] == 'passed'
     assert layout.artifact('planning_gate_report.json').is_file()
     assert (layout.case_root / 'run.log').is_file()
-    assert json.loads((layout.case_root / 'run.json').read_text())['layout_version'] == LAYOUT_VERSION
+    assert read_artifact(layout.case_root / 'run.json')['layout_version'] == LAYOUT_VERSION
     assert not list(layout.case_root.rglob('.zerorepo'))
     assert not (layout.case_root / 'workspace').exists()
     for directory in (layout.rtl, layout.directory('fragments')):
         assert list(directory.iterdir())
         assert all(p.suffix in {'.v', '.sv', '.vh', '.svh'} for p in directory.iterdir())
     for name in ('stage5_codegen.json', 'stage6_merge.json'):
-        manifest = json.loads(layout.artifact(name).read_text())
+        manifest = read_artifact(layout.artifact(name))
         for record in manifest['module_files']:
             for key in ('workspace_file', 'fragment_file', 'merged_file'):
                 if record.get(key):

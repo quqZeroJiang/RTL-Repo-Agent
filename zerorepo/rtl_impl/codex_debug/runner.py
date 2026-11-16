@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 from zerorepo.rtl_impl.debug_agent.system_debug_runner import SystemSimReviewer
+from zerorepo.rtl_impl.debug_agent.config import OpenAIConfig
 from zerorepo.rtl_impl.repo_react.schemas import RepoReActResult
 
 from .schemas import CodexDebugRunDescriptor
+from .policy import run_budget
 
 
 TOOL_NAMES = [
@@ -24,8 +26,12 @@ TOOL_NAMES = [
     "read_module_semantics",
     "query_rtl_kg",
     "trace_signal_cause",
+    "get_signal_investigation",
+    "record_debug_hypothesis",
     "list_vcd_signals",
     "probe_vcd",
+    "read_wave_observation",
+    "read_debug_evidence",
     "run_check",
     "validate_rtl_changes",
     "get_debug_status",
@@ -33,20 +39,27 @@ TOOL_NAMES = [
 
 
 DEFAULT_PROMPT = """
-Before editing, query_rtl_memories for relevant prior experience. Read a relevant
-revision, check its applicability against this task's specification, then use
-record_memory_application to explain apply/reject/not_applicable and actual RTL
-targets. Empty memory is valid; do not force adoption. Experience cannot change
-the spec, oracle or verification rules. After changes, still evaluate and
-accept/rollback normally. A remembered rule or accepted candidate is not PASS.
+Use prior experience when useful; memory queries and application records are optional.
+Experience cannot change the spec, oracle or verification rules.
+An accepted working version is not a verification PASS.
 Debug the RTL implementation in this task and leave the accepted baseline passing.
 
 Scope and workflow:
 - Work only inside this task directory. Read spec/ and merged/; edit only .v/.sv files under merged/.
 - Use the zerorepo_rtl_debug MCP tools for planning/KG, waveform, causal trace, status, and validation evidence.
 - Choose the KG, VCD, spec, status, and RTL inspection order that best fits your diagnosis.
+- Trace with an explicit hierarchy_path when a module has multiple instances. Use step for one-hop
+  investigation or cone for bounded upstream exploration; continue using the returned investigation_id.
+- Read get_signal_investigation to recover paths and unresolved frontier. Treat rankings as leads,
+  and use waveform probes to distinguish hypotheses. Read focused spec/skeleton/plan when useful;
+  the original skeleton may be revised and detailed generation contracts are not a prerequisite.
 - After every non-empty native RTL edit call validate_rtl_changes(action="evaluate").
 - Inspect the objective lint/simulation/metric/trace result, then explicitly accept or rollback that candidate.
+- Choose whether to accept, continue editing, or roll back. Mismatch increases, earlier failures,
+  neutral metrics, lint failures and unavailable simulation evidence do not force rollback.
+- In trusted-case debugging, accept chooses the next working baseline, including failed/unavailable
+  candidates. Only the final verifier establishes PASS. At the patch limit, resolve the current
+  candidate with accept or rollback; do not submit further edited candidates.
 - Do not bypass validation with shell lint/simulation commands and do not copy expected/reference values into RTL.
 - Before finishing, get_debug_status must report clean_accepted. A dirty or pending candidate is rolled back.
 """.strip()
@@ -55,7 +68,31 @@ Scope and workflow:
 CONTINUE_PROMPT = """
 The accepted RTL baseline still does not pass objective verification. Continue debugging autonomously
 in the same task and use the available native tools and zerorepo_rtl_debug MCP tools as you judge useful.
+Planning, skeleton and specification context is available on demand through read_module_semantics;
+use trace_signal_cause to follow concrete dependencies and waveform tools to distinguish hypotheses.
+Choose whether to retain or roll back evaluated candidates; metric regressions do not force a decision.
 Keep the workspace clean_accepted whenever you finish a candidate decision.
+""".strip()
+
+
+GUIDED_PROMPT = """
+Graph-guided investigation:
+- Start from the current investigation and frontier supplied below; get_debug_status refreshes that summary.
+- Follow trace_signal_cause along concrete instance/data/control dependencies to relevant assignments.
+  Continue the returned investigation_id and inspect get_signal_investigation to recover your path.
+- Use record_debug_hypothesis to state a suspected faulty rule and what observation distinguishes it.
+  Use focused probe_vcd calls to test that hypothesis, optionally passing its IDs and purpose.
+  The default view is a sampled table: read columns before rows. Use read_wave_observation
+  for raw query rows and read_debug_evidence for full summarized verification/KG results.
+  Update the hypothesis with the returned observation_ids; assessments remain your interpretation.
+- Reuse prior observations. If probing stops producing new evidence, trace another frontier or read
+  focused specification/skeleton/plan context. Avoid repeatedly browsing unrelated reference state.
+- Large collections of waveform samples can shift debugging toward fitting particular mismatches.
+  Treat observed numbers as diagnostic samples: identify the faulty dependency, branch or timing rule,
+  then derive corrected behavior from the specification or algorithm.
+- Waveform detail defaults to a compact summary; detail="full" retains access to original values.
+  No trace, hypothesis, planning read, or waveform-call count is a prerequisite for editing/validation.
+- A lower mismatch count is feedback, not independent confirmation of a root cause or specification correctness.
 """.strip()
 
 
@@ -68,19 +105,34 @@ class CodexDebugRunner:
         codex_bin: str = "codex",
         profile: str = "proxy-a",
         model: str = "",
+        llm_config: OpenAIConfig | None = None,
         timeout: int = 10800,
         multi_agent: bool = False,
         logger: Any | None = None,
     ) -> None:
         self.codex_bin = codex_bin
-        self.profile = profile.strip()
+        from .provider import PROFILE
+        self.profile = PROFILE if llm_config is not None else profile.strip()
         self.model = model
+        self.llm_config = llm_config
         self.timeout = int(timeout)
         self.multi_agent = bool(multi_agent)
         self.logger = logger
 
     def run(self, descriptor: CodexDebugRunDescriptor, *, prompt: str = DEFAULT_PROMPT) -> RepoReActResult:
         descriptor.private_root.mkdir(parents=True, exist_ok=True)
+        if descriptor.verification_backend == 'trusted_case':
+            state_path = descriptor.private_root / 'session_state.json'
+            saved = json.loads(state_path.read_text()) if state_path.is_file() else {}
+            if saved and saved.get('run_id') != descriptor.run_id:
+                raise ValueError('Persistent budget belongs to another run')
+            # Older sessions stored their limit only in the descriptor.
+            old_path = descriptor.private_root / 'run_descriptor.json'
+            if saved and 'max_validation_trials' not in saved and old_path.is_file():
+                old = json.loads(old_path.read_text())
+                if old.get('run_id') == descriptor.run_id:
+                    saved['max_validation_trials'] = old['max_validation_trials']
+            descriptor = descriptor.model_copy(update={'max_validation_trials': run_budget(descriptor, saved)})
         if descriptor.codex_session_id:
             state = json.loads((descriptor.private_root / "session_state.json").read_text())
             accepted = descriptor.private_root / "accepted_baseline" / "merged"
@@ -93,6 +145,9 @@ class CodexDebugRunner:
         descriptor_path = descriptor.private_root / "run_descriptor.json"
         self._write_descriptor(descriptor_path, descriptor)
         process_env = os.environ.copy()
+        if self.llm_config is not None:
+            from .provider import provider_environment
+            process_env.update(provider_environment(self.llm_config))
         if self.profile:
             try:
                 codex_home = self._prepare_private_codex_home(descriptor.private_root)
@@ -114,6 +169,14 @@ class CodexDebugRunner:
         all_stderr: list[str] = []
         status: dict[str, Any] = {}
 
+        if descriptor.verification_backend == 'trusted_case' or descriptor.diagnosis_policy == 'kg_guided':
+            # Seed through the same session backend before constructing the first
+            # model prompt and migrate fixed budgets even when already exhausted.
+            # MCP startup subsequently reuses the persisted state/investigation.
+            from .session import CodexDebugSession
+            bootstrap = CodexDebugSession(descriptor, logger=self.logger)
+            bootstrap.close()
+
         while True:
             previous_status = self._read_status(descriptor.private_root)
             previous_budgets = previous_status.get("budgets") or {}
@@ -129,6 +192,14 @@ class CodexDebugRunner:
             )
             self._write_descriptor(descriptor_path, episode_descriptor)
             last_message_path = descriptor.private_root / f"codex_last_message_episode_{episode:03d}.txt"
+            guidance = ''
+            if descriptor.verification_backend == 'trusted_case':
+                guidance = '\n\nCurrent task status:\n' + json.dumps({
+                    'top_module': descriptor.top_module, 'phase': previous_status.get('phase'),
+                    'latest': previous_status.get('latest'), 'budgets': previous_status.get('budgets')}, ensure_ascii=False)
+            if descriptor.diagnosis_policy == 'kg_guided':
+                guidance += '\n\n' + GUIDED_PROMPT + '\nCurrent investigation:\n' + json.dumps(
+                    previous_status.get('investigation', {}), ensure_ascii=False)
             isolated_web_job=os.environ.get('ZEROREPO_WEB_JOB')=='1'
             if isolated_web_job:
                 model_output=descriptor.private_root/'model_output'
@@ -136,7 +207,8 @@ class CodexDebugRunner:
                 last_message_path=model_output/last_message_path.name
             if not session_id:
                 command = self.build_command(
-                    episode_descriptor, descriptor_path, last_message_path, prompt
+                    episode_descriptor, descriptor_path, last_message_path,
+                    prompt + guidance
                 )
             else:
                 command = self.build_resume_command(
@@ -144,7 +216,7 @@ class CodexDebugRunner:
                     descriptor_path,
                     last_message_path,
                     session_id,
-                    CONTINUE_PROMPT,
+                    CONTINUE_PROMPT + guidance,
                 )
             tee_path = descriptor.private_root / f"codex_trace_episode_{episode:03d}.jsonl"
             bridge=None
@@ -413,6 +485,10 @@ class CodexDebugRunner:
 
     def profile_layers(self):
         """Read exactly the layers used by the runner, without creating state."""
+        if self.llm_config is not None:
+            from .provider import provider_config, provider_environment
+            provider_environment(self.llm_config)  # Fail before changing saved state.
+            return None, None, {}, provider_config(self.llm_config, self.model)
         if not self.profile or Path(self.profile).name != self.profile:
             raise ValueError("Codex profile must be a plain profile name")
 
@@ -438,13 +514,19 @@ class CodexDebugRunner:
         source_home, source_profile, base_config, profile_config = self.profile_layers()
 
         target_home = (private_root / "codex_home").resolve()
-        if target_home == source_home or source_home.is_relative_to(target_home):
+        if source_home is not None and (target_home == source_home or source_home.is_relative_to(target_home)):
             raise ValueError("Private CODEX_HOME overlaps the source CODEX_HOME")
         target_home.mkdir(parents=True, mode=0o700, exist_ok=True)
 
         # exec resume does not accept --profile. Its default config must still
         # resolve to the selected profile/provider, without credentials in argv.
         effective = self._merge_config(base_config, profile_config)
+        catalog = None
+        if self.llm_config is not None:
+            from .provider import model_catalog
+            catalog = model_catalog(effective)
+            if catalog is not None:
+                effective["model_catalog_json"] = str(target_home / "models.json")
         if os.environ.get('ZEROREPO_WEB_JOB')=='1':
             # Do not expose unrelated MCP credentials/providers to the model view.
             effective.pop('mcp_servers',None)
@@ -464,10 +546,15 @@ class CodexDebugRunner:
             # persisted provider defaults before migrating, never overwrite them.
             if self._provider_binding(self._read_toml(target_base)) != binding:
                 raise RuntimeError("Selected Codex provider differs from the saved session; existing session preserved")
+        if catalog is not None:
+            (target_home / "models.json").write_text(json.dumps(catalog, indent=2), encoding="utf-8")
         target_base.write_text(self._serialize_toml(effective), encoding="utf-8")
         target_base.chmod(0o600)
-        target_profile = target_home / source_profile.name
-        shutil.copy2(source_profile, target_profile)
+        target_profile = target_home / f"{self.profile}.config.toml"
+        if source_profile is None:
+            target_profile.write_text(self._serialize_toml(effective), encoding="utf-8")
+        else:
+            shutil.copy2(source_profile, target_profile)
         target_profile.chmod(0o600)
         binding_path.write_text(json.dumps(binding, sort_keys=True), encoding="utf-8")
         binding_path.chmod(0o600)

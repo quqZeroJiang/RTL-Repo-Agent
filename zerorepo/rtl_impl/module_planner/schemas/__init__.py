@@ -1,4 +1,10 @@
 from .planning import SourceEvidence, StateAccess, StateObject, BehaviorObligation, TaskPlanningContract
+from .generation_contracts import (
+    ModuleContractBundle, ExpectedFragmentContract, ObservedFragmentContract,
+    ContractCheckReport, CompositionPlan,
+    GenerationContractConfig, RefinementIssue, RefinementWorkState,
+    PackedLayout, ElementPermutation, ChildPortConnection,
+)
 from .common import (
     AtomType,
     AtomScope,
@@ -179,6 +185,9 @@ from .temporal import (
 )
 
 __all__ = [
+    "ModuleContractBundle", "ExpectedFragmentContract", "ObservedFragmentContract",
+    "ContractCheckReport", "CompositionPlan", "GenerationContractConfig",
+    "RefinementIssue", "RefinementWorkState", "PackedLayout", "ElementPermutation", "ChildPortConnection",
     "SourceEvidence", "StateAccess", "StateObject", "BehaviorObligation", "TaskPlanningContract",
     "AtomType",
     "DocumentArchetype",

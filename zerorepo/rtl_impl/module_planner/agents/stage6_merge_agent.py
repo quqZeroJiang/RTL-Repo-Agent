@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact, unpack_artifact
 
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout, artifact_dir
 
@@ -31,6 +32,8 @@ from ..schemas import (
 from .base import BaseStageAgent, model_dump, validate_model
 from ..utils.artifact_store import atomic_write_json
 from ..utils.local_repair import fingerprint
+from ..utils.generation_contracts import plan_composition, check_module, load_bundle, binding_view
+from ..schemas.generation_contracts import GenerationContractConfig
 from .global_defines import (
     build_global_defines_context,
     copy_e203_canonical_define_files,
@@ -67,6 +70,7 @@ class Stage6MergeAgent(BaseStageAgent):
         kg_service: Any | None = None,
         planning_context_retriever: Any | None = None,
         oracle_root: str | Path = "/home/mokita/RealBench",
+        generation_contracts: dict | None = None,
     ):
         super().__init__(llm_client, context_provider, artifact_sink, logger)
         self.output_root = Path(output_root) if output_root is not None else None
@@ -75,6 +79,8 @@ class Stage6MergeAgent(BaseStageAgent):
         self.kg_service = kg_service
         self.planning_context_retriever = planning_context_retriever
         self.oracle_root = Path(oracle_root).expanduser()
+        self.contract_config = GenerationContractConfig.model_validate(generation_contracts or {})
+        self._contract_files = {}
         self.kg_retriever = (
             KGRetriever(kg_service)
             if kg_service is not None and getattr(kg_service, "is_enabled", lambda: False)()
@@ -98,13 +104,20 @@ class Stage6MergeAgent(BaseStageAgent):
         spec_blocks = self._get_spec_blocks_artifact(partial_artifacts)
         stage5 = self._get_stage5_artifact(partial_artifacts)
         stage5_by_module = {item.module: item for item in stage5.module_files}
-        self._ensure_global_defines_copied(task, partial_artifacts)
+        try:
+            self._ensure_global_defines_copied(task, partial_artifacts)
+        except Exception as exc:
+            self.logger.warning("[%s] Global definitions unavailable; continuing modules: %s", self.stage_name, exc)
 
         records: List[ModuleMergeRecord] = []
         for module_name in spec_blocks.module_order:
-            if module_name not in stage5_by_module:
-                raise ValueError(f"Stage6 missing stage5 fragments for `{module_name}`")
-            records.append(self.run_module(task, partial_artifacts, module_name, stage5_by_module[module_name]))
+            try:
+                record = stage5_by_module.get(module_name) or ModuleCodegenRecord(module=module_name,
+                    status="failed", error="Missing Stage5 record", workspace_file=str(artifact_dir(self.workspace_root, "fragments") / f"{module_name}_fragments.v"))
+                records.append(self.run_module(task, partial_artifacts, module_name, record))
+            except Exception as exc:
+                self.logger.warning("[%s] %s failed; continuing: %s", self.stage_name, module_name, exc)
+                records.append(ModuleMergeRecord(module=module_name, status="failed", error=str(exc)))
 
         artifact = Stage6MergeArtifact(
             task_id=task.task_id,
@@ -118,9 +131,12 @@ class Stage6MergeAgent(BaseStageAgent):
                 self.stage_name,
                 quality_errors,
             )
-        if persist_callback is not None:
-            persist_callback({"manifest": model_dump(artifact)})
-        self.artifact_sink.record_stage_output(self.stage_name, artifact, task)
+        try:
+            if persist_callback is not None:
+                persist_callback({"manifest": model_dump(artifact)})
+            self.artifact_sink.record_stage_output(self.stage_name, artifact, task)
+        except Exception as exc:
+            self.logger.warning("[%s] Manifest/observer unavailable; returning execution result: %s", self.stage_name, exc)
         return artifact
 
     def run_module(
@@ -155,7 +171,10 @@ class Stage6MergeAgent(BaseStageAgent):
                     merged_file=str(Path(entry["workspace_path"])),
                 )
 
-        self._ensure_global_defines_copied(task, partial_artifacts)
+        try:
+            self._ensure_global_defines_copied(task, partial_artifacts)
+        except Exception as exc:
+            self.logger.warning("[%s] Global definitions unavailable; merge continues: %s", self.stage_name, exc)
         stage3 = self._get_stage3_artifact(partial_artifacts)
         spec_by_module = {item.module: item for item in spec_blocks.modules}
         skeleton_by_module = {item.module: item for item in stage3.module_records} if stage3 is not None else {}
@@ -163,12 +182,31 @@ class Stage6MergeAgent(BaseStageAgent):
             raise ValueError(f"Stage6 missing spec blocks for `{module_name}`")
 
         module_skeleton, module_skeleton_file = self._read_module_skeleton_context(skeleton_by_module.get(module_name))
-        fragment_file = Path(record.workspace_file)
+        fragment_file = Path(record.workspace_file) if record.workspace_file else artifact_dir(self.workspace_root, "fragments") / f"{module_name}_fragments.v"
         if not fragment_file.exists():
-            raise FileNotFoundError(f"Stage6 fragment file does not exist: {fragment_file}")
+            self._write_text(fragment_file, "")
         generated_fragments = fragment_file.read_text(encoding="utf-8").replace("\r\n", "\n")
         dependency_context = self._build_dependency_context(module_name, partial_artifacts)
         module_plan = self._read_module_plan_context(module_name, partial_artifacts)
+        composition = None
+        self._contract_files.pop(module_name, None)
+        try:
+            layout = ArtifactLayout(self.workspace_root)
+            bundle = load_bundle(layout.generation_contract_bundle(module_name))
+            self._contract_files[module_name] = None
+            try:
+                candidate_sidecar = fragment_file.with_name(f"{module_name}_contracts.json")
+                sidecar_path = candidate_sidecar if candidate_sidecar.is_file() else layout.stage5_contracts(module_name)
+                sidecar = read_artifact(sidecar_path)
+                if sidecar.get("expected_bundle", {}).get("contract_fingerprint") != bundle.contract_fingerprint:
+                    raise ValueError("Fragment contract evidence belongs to a different expected contract")
+                entries = sidecar.get("contracts", [])
+                self._contract_files[module_name] = sidecar_path
+            except (OSError, ValueError):
+                entries = []
+            composition = plan_composition(self.llm_client, self.workspace_root, bundle, entries, generated_fragments)
+        except Exception as exc:
+            self.logger.warning("[%s] Composition analysis unavailable for %s; merge continues: %s", self.stage_name, module_name, exc)
         retrieval_key = fingerprint({"version": "stage6_retrieval_sources_v1", "module": module_name,
             "spec": spec_by_module[module_name], "skeleton": module_skeleton,
             "fragments": generated_fragments, "plan": module_plan, "dependencies": dependency_context})
@@ -179,14 +217,15 @@ class Stage6MergeAgent(BaseStageAgent):
             expected_key=retrieval_key,
         )
         if retrieval_result is None:
-            retrieval_result = self.merge_context_retriever.select_spec_refs(
-                module_name=module_name,
-                module_spec=spec_by_module[module_name],
-                module_skeleton=module_skeleton,
-                generated_fragments=generated_fragments,
-                module_plan=module_plan,
-                dependency_context=dependency_context,
-            )
+            try:
+                retrieval_result = self.merge_context_retriever.select_spec_refs(
+                    module_name=module_name, module_spec=spec_by_module[module_name],
+                    module_skeleton=module_skeleton, generated_fragments=generated_fragments,
+                    module_plan=module_plan, dependency_context=dependency_context)
+            except Exception as exc:
+                retrieval_result = MergeContextRetrievalResult(module=module_name,
+                    selected_spec_refs=[b.block_id for b in spec_by_module[module_name].blocks],
+                    fallback_used=True, code_gap_notes=[f"Retrieval unavailable: {exc}; using full module specifications"])
             self._write_json(self._merge_retrieval_file(module_name), model_dump(retrieval_result))
             self._write_merge_cache_stamp(module_name, "spec", retrieval_key, model_dump(retrieval_result))
         else:
@@ -241,27 +280,33 @@ class Stage6MergeAgent(BaseStageAgent):
                 )
                 planning_kg_context = self.planning_context_retriever.to_prompt_json(context)
             except Exception as exc:
-                mode = str(getattr(self.planning_context_retriever.kg_service, "mode", "required"))
-                if mode == "required":
-                    raise
                 self.logger.warning(
                     "[%s] Planning KG context unavailable for %s; using sidecars: %s",
                     self.stage_name,
                     module_name,
                     exc,
                 )
-        prompt = stage6_merge.build_prompt(
-            module_spec=module_spec,
-            module_skeleton=module_skeleton,
-            planning_kg_context=planning_kg_context,
-            kg_child_context=(
-                self._format_kg_child_context_for_prompt(kg_child_context)
-                if kg_child_context.get("retrieval_requested")
-                else ""
-            ),
-            global_defines_context=dependency_context.get("global_defines_context", ""),
-            generated_fragments=generated_fragments,
-        )
+        def build_fallback_prompt():
+            from ..utils.prompt_context import shared_input_prompt
+            def structured(text):
+                try:
+                    return json.loads(text)
+                except (ValueError, TypeError):
+                    return text
+            inputs = {"MODULE_SPECIFICATION": module_spec, "MODULE_SKELETON": module_skeleton,
+                "PLANNING_KG_CONTEXT": structured(planning_kg_context),
+                "KG_CHILD_CONTEXT": kg_child_context if kg_child_context.get("retrieval_requested") else {},
+                "GLOBAL_DEFINES_CONTEXT": dependency_context.get("global_defines_context", ""),
+                "GENERATED_FRAGMENTS": generated_fragments}
+            if composition:
+                inputs.update(FROZEN_EXPECTED_CONTRACT=bundle.model_dump(), COMPOSITION_PLAN=composition.model_dump())
+            if record.failed_subtasks or record.status != "completed":
+                inputs["MISSING_OR_FAILED_FRAGMENTS"] = {"status": record.status, "error": record.error,
+                    "tasks": record.failed_subtasks,
+                    "instruction": "Complete missing planned behavior from specification, preserving fixed contracts."}
+            return shared_input_prompt(stage6_merge.PROMPT_TEMPLATE.split("# MODULE SPECIFICATION", 1)[0], inputs,
+                output_rule="Return only one complete Verilog module, with canonical signal names and no reference wrappers or Markdown.")
+        prompt = build_fallback_prompt
         stage_context = {
             "task_id": task.task_id,
             "module": module_name,
@@ -282,7 +327,7 @@ class Stage6MergeAgent(BaseStageAgent):
 
         merged_file = self._merged_file(module_name)
         self.logger.info("[%s] Merging %s into %s", self.stage_name, module_name, merged_file)
-        self._log_stage_input(prompt=prompt, images=[], stage_context=stage_context)
+        self._log_stage_input(prompt="Progressive semantic merge; full fallback context is constructed only if needed.", images=[], stage_context=stage_context)
         merged_code = self._invoke_semantic_merge(
             prompt=prompt,
             task=task,
@@ -301,11 +346,116 @@ class Stage6MergeAgent(BaseStageAgent):
             fragment_file=fragment_file,
         )
         self._write_text(merged_file, merged_code.rstrip() + "\n")
+        self.check_contracts(module_name, merged_file, phase="post_merge", partial_artifacts=partial_artifacts,
+                             repair_context=prompt)
         return ModuleMergeRecord(
             module=module_name,
             fragment_file=str(fragment_file),
             merged_file=str(merged_file),
         )
+
+    def _contract_repair_budget(self, module_name, report):
+        layout = ArtifactLayout(self.workspace_root)
+        path = layout.contract_refinement(module_name) / "merge_repairs" / f"{report.contract_fingerprint}.json"
+        def save(data):
+            atomic_write_json(path, {**data, "checksum": fingerprint(data)})
+        try:
+            saved = read_artifact(path)
+            data = {k: v for k, v in saved.items() if k != "checksum"}
+            if (saved.get("checksum") != fingerprint(data)
+                    or data.get("schema_version") != "merge_contract_repair_budget_v1"
+                    or data.get("contract_fingerprint") != report.contract_fingerprint
+                    or type(data.get("attempts")) is not int or data["attempts"] < 0):
+                raise ValueError("Merge repair budget checksum mismatch; budget was not reset")
+            return data, save
+        except (OSError, ValueError):
+            if path.exists():
+                raise
+        # Import retained request evidence once when upgrading an interrupted
+        # generation. A transport retry has the same request directory.
+        bundle_path = layout.generation_contract_bundle(module_name)
+        created = bundle_path.stat().st_mtime_ns if bundle_path.is_file() else 0
+        retained = []
+        for status_path in (layout.case_root / "generate/traces/requests/stage6_contract_repair" / module_name).glob("*/status.json"):
+            event = read_artifact(status_path)
+            if created and event.get("updated_at_ns", 0) >= created:
+                retained.append(str(status_path.relative_to(layout.case_root)))
+        data = {"schema_version": "merge_contract_repair_budget_v1", "contract_fingerprint": report.contract_fingerprint,
+                "attempts": max(report.repair_attempts, len(retained)), "retained_request_evidence": retained}
+        save(data)
+        return data, save
+
+    def check_contracts(self, module_name, path, *, phase, partial_artifacts=None, repair_context=None,
+                        repair_on_failure=False):
+        """Common path for ReAct, raw fallback, resume, and post-debug evidence."""
+        path = Path(path)
+        if not path.is_file():
+            return None
+        try:
+            support = self._lint_support_files(module_name, partial_artifacts) if partial_artifacts else []
+            report = check_module(self.workspace_root, module_name, path.read_text(), phase=phase, support_files=support, config=self.contract_config)
+            budget, save_budget = self._contract_repair_budget(module_name, report)
+            if report.failures and repair_on_failure and repair_context is None:
+                try:
+                    bundle = load_bundle(ArtifactLayout(self.workspace_root).generation_contract_bundle(module_name))
+                    _, renames = binding_view(ArtifactLayout(self.workspace_root), bundle)
+                    specs = self._get_spec_blocks_artifact(partial_artifacts)
+                    spec = next(s for s in specs.modules if s.module == module_name)
+                    plan = self._read_module_plan_context(module_name, partial_artifacts)
+                    repair_context = {"expected": bundle.model_dump(), "specifications": model_dump(spec),
+                        "module_plan": model_dump(plan) if plan is not None else None, "physical_renames": renames}
+                except Exception as exc:
+                    report.tool_errors.append(f"Cannot build grounded repair context: {exc}")
+            while report.failures and repair_context is not None and budget["attempts"] < self.contract_config.merge_repair_attempts:
+                budget["attempts"] += 1
+                save_budget(budget)  # Allocate before request; interruption cannot reset it.
+                attempts = budget["attempts"]
+                try:
+                    options = self.llm_client.request_options(stage="stage6_contract_repair", module=module_name,
+                        output_root=self.output_root, attempt=attempts)
+                    from ..utils.prompt_context import SHARED_INPUT_MARKER, expand_shared_context, shared_input_prompt
+                    if callable(repair_context):
+                        repair_context = repair_context()
+                    source_context = repair_context
+                    if isinstance(source_context, str) and SHARED_INPUT_MARKER in source_context:
+                        wire, _ = json.JSONDecoder().raw_decode(source_context.split(SHARED_INPUT_MARKER, 1)[1])
+                        source_context = expand_shared_context(wire)
+                    repair_prompt = shared_input_prompt(
+                        "Repair against the frozen contract and original specifications. Preserve module interface, "
+                        "planning obligations and Verilog style constraints. Never weaken expected requirements.",
+                        {"SOURCE_CONTEXT": source_context, "CURRENT_MODULE": path.read_text(),
+                         "INDEPENDENT_CONTRACT_FAILURES": [i.model_dump() for i in report.failures]},
+                        output_rule="Return only the full repaired Verilog module; no Markdown or reference wrappers.")
+                    raw = self.llm_client.complete(system_prompt=self.system_role, user_prompt=repair_prompt,
+                        images=None, request_options=options)
+                    if not isinstance(raw, str):
+                        raise ValueError("Contract repair must return full RTL text")
+                    candidate = self._extract_verilog_code(raw)
+                    errors = self._validate_raw_merge_envelope(candidate, module_name)
+                    if errors:
+                        raise ValueError("; ".join(errors))
+                    # Publish a complete candidate even when further repairs are
+                    # needed; existing debug then receives its exact evidence.
+                    self._write_text(path, candidate.rstrip() + "\n")
+                    report = check_module(self.workspace_root, module_name, candidate.rstrip() + "\n", phase=phase, support_files=support, config=self.contract_config)
+                except Exception as exc:
+                    report.tool_errors.append(f"Contract repair attempt {attempts}: {type(exc).__name__}: {exc}")
+            report.repair_attempts = max(report.repair_attempts, budget["attempts"])
+            atomic_write_json(ArtifactLayout(self.workspace_root).contract_checks(module_name), report.model_dump())
+            return report
+        except Exception as exc:
+            self.logger.warning("[%s] Contract checking unavailable for %s; continuing: %s", self.stage_name, module_name, exc)
+            try:
+                from ..schemas.generation_contracts import ContractCheckItem, ContractCheckReport
+                from ..utils.generation_contracts import CHECKER_VERSION
+                failed = ContractCheckReport(module=module_name, phase=phase,
+                    code_fingerprint=fingerprint(path.read_text()), contract_fingerprint="unavailable",
+                    checker_version=CHECKER_VERSION, tool_errors=[f"{type(exc).__name__}: {exc}"],
+                    items=[ContractCheckItem(id="checker_unavailable", status="unknown", method="coverage", message=str(exc))])
+                atomic_write_json(ArtifactLayout(self.workspace_root).contract_checks(module_name), failed.model_dump())
+            except OSError:
+                pass
+            return None
 
     def build_prompt(self, task_input: PlannerTaskInput, partial_artifacts: Dict[str, Any], stage_context: Dict[str, Any]):
         raise NotImplementedError("Stage6MergeAgent uses a custom raw-Verilog flow.")
@@ -313,7 +463,7 @@ class Stage6MergeAgent(BaseStageAgent):
     def _invoke_semantic_merge(
         self,
         *,
-        prompt: str,
+        prompt: str | Callable[[], str],
         task: PlannerTaskInput,
         partial_artifacts: Dict[str, Any],
         module_name: str,
@@ -333,7 +483,7 @@ class Stage6MergeAgent(BaseStageAgent):
             and item.get("must_include")
             and str(item.get("name") or "").endswith((".v", ".sv"))
         ]
-        contracts_file = ArtifactLayout(self.workspace_root).stage5_contracts(module_name)
+        contracts_file = self._contract_files.get(module_name, ArtifactLayout(self.workspace_root).stage5_contracts(module_name))
         draft_file = artifact_dir(self.workspace_root, "merge_drafts") / f"{module_name}_draft.v"
 
         # 读取 module_plan（如有）
@@ -351,7 +501,7 @@ class Stage6MergeAgent(BaseStageAgent):
             merged_file=merged_file,
             draft_file=draft_file,
             fragment_file=fragment_file,
-            contracts_file=contracts_file if contracts_file.exists() else None,
+            contracts_file=contracts_file if contracts_file is not None and contracts_file.exists() else None,
             global_defines_manifest=manifest,
             required_includes=required_includes,
             lint_support_files=self._lint_support_files(module_name, partial_artifacts),
@@ -365,7 +515,7 @@ class Stage6MergeAgent(BaseStageAgent):
 
         def fallback(raw_override: str | None = None) -> str:
             return self._invoke_raw_with_repair(
-                prompt,
+                prompt() if callable(prompt) else prompt,
                 task,
                 partial_artifacts,
                 module_name,
@@ -391,6 +541,9 @@ class Stage6MergeAgent(BaseStageAgent):
             manifest=manifest,
             learned_rules_available=learned_rules_available,
         )
+        composition_path = ArtifactLayout(self.workspace_root).composition_plan(module_name)
+        if composition_path.is_file():
+            initial_prompt += "\nRead composition_plan for the program plan and proposed actions. Read fragment_contracts and module_plan as needed for affected tasks; do not copy frozen evidence."
 
         # Create AgentScope model from the planner backend config instead of environment variables.
         from zerorepo.rtl_impl.debug_agent.adapters import debug_openai_config_from_planner_config
@@ -402,6 +555,13 @@ class Stage6MergeAgent(BaseStageAgent):
                 llm_config = getattr(getattr(self.llm_client, "backend", None), "config", None)
             cfg = debug_openai_config_from_planner_config(llm_config)
             model = make_openai_model(cfg)
+            if hasattr(model, "observe_transport_requests"):
+                model.observe_transport_requests()
+            executor = getattr(self.llm_client, "executor", None)
+            if executor is not None:
+                model.request_recorder = lambda record: executor.record({
+                    **record, "stage": "stage6_semantic_merge", "module": module_name,
+                    "operation": "semantic_merge", "model": cfg.model, "provider": cfg.base_url})
             formatter = make_formatter(cfg.model, cfg.base_url)
         except Exception as exc:
             self.logger.warning(
@@ -514,11 +674,12 @@ class Stage6MergeAgent(BaseStageAgent):
             )
 
         self._write_text(rtl_path, stripped.rstrip() + "\n")
-        syntax_correct, syntax_output = check_syntax(
-            str(rtl_path),
-            top_module=module_name,
-            support_files=self._lint_support_files(module_name, partial_artifacts),
-        )
+        try:
+            syntax_correct, syntax_output = check_syntax(
+                str(rtl_path), top_module=module_name,
+                support_files=self._lint_support_files(module_name, partial_artifacts))
+        except Exception as exc:
+            syntax_correct, syntax_output = False, f"Syntax tool unavailable: {type(exc).__name__}: {exc}"
         if syntax_correct:
             self._write_stage6_syntax_diagnostic(
                 module_name=module_name,
@@ -659,7 +820,7 @@ class Stage6MergeAgent(BaseStageAgent):
             raise ValueError("Module skeleton requires authoritative JSON")
         path = self._resolve_output_path(str(export_file))
         from ..schemas import ModuleSkeletonExport
-        export = ModuleSkeletonExport.model_validate_json(path.read_text(encoding="utf-8"))
+        export = ModuleSkeletonExport.model_validate(read_artifact(path))
         return export.module_frame, str(path)
 
     def _merged_file(self, module_name: str) -> Path:
@@ -710,7 +871,7 @@ class Stage6MergeAgent(BaseStageAgent):
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             self._validate_merge_cache_stamp(module_name, "spec", expected_key, payload)
             result = validate_model(MergeContextRetrievalResult, payload)
             self._validate_cached_merge_retrieval(result, module_name=module_name, module_spec=module_spec)
@@ -757,7 +918,7 @@ class Stage6MergeAgent(BaseStageAgent):
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             self._validate_merge_cache_stamp(module_name, "children", expected_key, payload)
             if payload.get("schema_version") != "merge_child_context_v1":
                 raise ValueError("schema_version must remain merge_child_context_v1")
@@ -781,7 +942,7 @@ class Stage6MergeAgent(BaseStageAgent):
             "source_fingerprint": key, "result_fingerprint": fingerprint(payload)})
 
     def _validate_merge_cache_stamp(self, module, kind, key, payload):
-        stamp = json.loads(self._merge_cache_stamp(module, kind).read_text())
+        stamp = read_artifact(self._merge_cache_stamp(module, kind))
         if not key or stamp["source_fingerprint"] != key or stamp["result_fingerprint"] != fingerprint(payload):
             raise ValueError("Merge cache source/content fingerprint mismatch")
 
@@ -802,7 +963,7 @@ class Stage6MergeAgent(BaseStageAgent):
             self.logger.warning("[%s] Module plan sidecar is missing: %s", self.stage_name, path)
             return None
         with open(path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
+            payload = unpack_artifact(json.load(f))
         plan = validate_model(ModulePlanArtifact, payload)
         if plan.module != module_name:
             raise ValueError(f"Stage6 expected module plan for `{module_name}`, got `{plan.module}`")

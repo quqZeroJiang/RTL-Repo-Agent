@@ -153,6 +153,7 @@ class RtlAssignment:
     code_snippet: str
     rhs_expression: str
     condition_exprs: tuple[str, ...] = ()
+    lhs_expression: str = ''
 
 
 def _count_word(line: str, word: str) -> int:
@@ -230,7 +231,7 @@ def _extract_assignments_from_block_heuristic(block: RtlBlock) -> list[RtlAssign
             else:
                 kind = "blocking"
 
-            rhs_signals = _extract_idents(rhs) - {lhs}
+            rhs_signals = _extract_idents(rhs)
             condition_signals: Set[str] = set()
             for expr in active_exprs:
                 condition_signals |= _extract_idents(expr)
@@ -306,8 +307,23 @@ def _assignment_condition_path(node: object, source: bytes) -> tuple[str, ...]:
                 ),
                 "",
             )
-            if selector:
-                conditions.append(selector)
+            item = next((child for child in named_children if str(getattr(child, 'type', '')) == 'case_item'
+                         and _node_contains(child, node)), None)
+            if selector and item is not None:
+                labels = [child for child in getattr(item, 'named_children', [])
+                          if str(getattr(child, 'type', '')) == 'case_item_expression']
+                if labels:
+                    values = [expression for label in labels for expression in getattr(label, 'named_children', [])]
+                    conditions.append(' || '.join(f'({selector} == {_node_text(source, value)})' for value in values))
+                else:
+                    other_values = [expression for child in named_children
+                                    if str(getattr(child, 'type', '')) == 'case_item'
+                                    for label in getattr(child, 'named_children', [])
+                                    if str(getattr(label, 'type', '')) == 'case_item_expression'
+                                    for expression in getattr(label, 'named_children', [])]
+                    conditions.append(' && '.join(f'({selector} != {_node_text(source, value)})' for value in other_values) or "1'b1")
+            if re.search(r'\bcase[zx]\b', _node_text(source, current)):
+                conditions.append('__unsupported_case_wildcard')
         current = getattr(current, "parent", None)
     conditions.reverse()
     return tuple(dict.fromkeys(item for item in conditions if item))
@@ -324,6 +340,7 @@ def _extract_assignments_from_block_treesitter(block: RtlBlock) -> list[RtlAssig
         "nonblocking_assignment": "nonblocking",
         "blocking_assignment": "blocking",
         "net_assignment": "continuous",
+        "net_decl_assignment": "continuous",
     }
     seq = 0
     for node in _iter_descendants(tree.root_node):
@@ -331,7 +348,8 @@ def _extract_assignments_from_block_treesitter(block: RtlBlock) -> list[RtlAssig
         kind = assignment_types.get(node_type)
         if kind is None:
             continue
-        named_children = list(getattr(node, "named_children", []) or [])
+        operands = next((child for child in node.named_children if child.type == 'operator_assignment'), node) if node_type == 'blocking_assignment' else node
+        named_children = list(getattr(operands, "named_children", []) or [])
         if len(named_children) < 2:
             continue
         lhs_text = _node_text(source, named_children[0]).strip()
@@ -340,14 +358,22 @@ def _extract_assignments_from_block_treesitter(block: RtlBlock) -> list[RtlAssig
             continue
         lhs = lhs_match.group(1)
         rhs = _node_text(source, named_children[-1]).strip()
+        if node_type == 'net_decl_assignment' and len(named_children) < 2:
+            continue
+        operator = next((child for child in named_children if child.type == 'assignment_operator'), None)
+        if operator is not None:
+            op = _node_text(source, operator).strip()
+            if op != '=':
+                rhs = f'({lhs_text}) {op[:-1]} ({rhs})'
         rhs_for_idents = _strip_comments_keep_lines(rhs)
         condition_exprs = _assignment_condition_path(node, source)
+        index_reads = _extract_idents(lhs_text) - {lhs}
+        if index_reads or lhs_text.lstrip().startswith('{'):
+            condition_exprs = (*condition_exprs, '__unsupported_lvalue_mapping')
         condition_signals: Set[str] = set()
         for expression in condition_exprs:
             condition_signals |= _extract_idents(expression)
-        condition_signals = {
-            signal for signal in condition_signals if not signal.isupper()
-        }
+        condition_signals |= index_reads
 
         start_row = int(getattr(getattr(node, "start_point"), "row")) - 1
         end_row = int(getattr(getattr(node, "end_point"), "row")) - 1
@@ -359,8 +385,8 @@ def _extract_assignments_from_block_treesitter(block: RtlBlock) -> list[RtlAssig
                 id=f"{block.id}.S{seq}",
                 block_id=block.id,
                 lhs=lhs,
-                rhs_signals=tuple(sorted(_extract_idents(rhs_for_idents) - {lhs})),
-                condition_signals=tuple(sorted(condition_signals - {lhs})),
+                rhs_signals=tuple(sorted(_extract_idents(rhs_for_idents))),
+                condition_signals=tuple(sorted(name for name in condition_signals if not name.startswith('__unsupported_'))),
                 kind=kind,  # type: ignore[arg-type]
                 clocking=block.clocking,
                 start_line=start_line,
@@ -368,6 +394,7 @@ def _extract_assignments_from_block_treesitter(block: RtlBlock) -> list[RtlAssig
                 code_snippet=_node_text(source, node).strip(),
                 rhs_expression=rhs,
                 condition_exprs=condition_exprs,
+                lhs_expression=lhs_text,
             )
         )
     assignments.sort(key=lambda item: (item.start_line, item.end_line, item.id))

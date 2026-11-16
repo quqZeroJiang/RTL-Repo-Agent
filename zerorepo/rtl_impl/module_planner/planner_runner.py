@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact, unpack_artifact
 
 from zerorepo.rtl_impl.artifact_layout import LAYOUT_VERSION, ArtifactLayout, artifact_path, artifact_dir
 from zerorepo.rtl_impl.artifact_retention import ArtifactRetention
@@ -41,6 +42,7 @@ from .agents import (
     Stage6MergeAgent,
 )
 from .agents.base import StageGenerationError, model_dump, validate_model
+from .utils.generation_contracts import GENERATION_CONTRACT_VERSION, write_summary
 from .interfaces import (
     NullPlanningArtifactSink,
     NullPlanningContextProvider,
@@ -155,6 +157,7 @@ class PlannerRunner:
         retrieval_limits: dict | None = None,
         artifacts: dict | None = None,
         execution_policy: dict | None = None,
+        generation_contracts: dict | None = None,
     ):
         self.output_root = Path(output_root).resolve()
         self.layout = ArtifactLayout(self.output_root)
@@ -199,6 +202,8 @@ class PlannerRunner:
                 codex_bin=debug_config.codex_bin,
                 codex_profile=debug_config.codex_profile,
                 codex_model=debug_config.codex_model,
+                codex_use_llm_config=debug_config.codex_use_llm_config,
+                diagnosis_policy=debug_config.diagnosis_policy,
                 codex_timeout=debug_config.codex_timeout,
                 codex_multi_agent=debug_config.codex_multi_agent,
                 openai_config=debug_openai_config_from_planner_config(llm_config),
@@ -247,6 +252,7 @@ class PlannerRunner:
             output_root=self.output_root,
             planning_context_retriever=self.planning_context_retriever,
             oracle_root=debug_config.oracle_root,
+            generation_contracts=generation_contracts,
         )
         self.stage6 = Stage6MergeAgent(
             self.llm_client,
@@ -257,6 +263,7 @@ class PlannerRunner:
             kg_service=self.kg_service,
             planning_context_retriever=self.planning_context_retriever,
             oracle_root=debug_config.oracle_root,
+            generation_contracts=generation_contracts,
         )
         # Persist request status/partial responses for early stages as well.
         for agent in (self.stage1, self.stage1_temporal, self.stage2, self.stage2_temporal):
@@ -415,6 +422,7 @@ class PlannerRunner:
                 ),
                 "interface_policy": self.INTERFACE_PLANNING_POLICY_VERSION,
                 "pipeline_policy": self.PIPELINE_POLICY_VERSION,
+                "generation_contract_policy": GENERATION_CONTRACT_VERSION,
             }
         )
         if resume:
@@ -484,17 +492,19 @@ class PlannerRunner:
         module_skeletons = None
         stage3_input_fingerprint = self._stage3_fingerprint(modules_artifact, repo_skeleton, stage2_decomposition)
         def update_sources(decomposition):
-            self._write_stage2_decomposition_payload(model_dump(decomposition))
             rebuilt = build_module_organized_artifact_from_repo_skeleton(
                 stage1_artifact=stage1_contracts, repo_skeleton=repo_skeleton, decomposition=decomposition)
-            modules_artifact.modules = rebuilt.modules
-            self._write_modules_payload(model_dump(modules_artifact))
             active = getattr(self.stage3, "_active_manifest", None)
             if active is not None:
                 for record in active.module_records:
                     if not self.stage3._record_is_reusable(record, expected_module=record.module,
                             expected_spec_path=record.source_refs.module_spec_file):
                         raise ValueError(f"Source addition invalidated completed skeleton: {record.module}")
+            # Check the whole batch and completed designs before publishing it.
+            self._write_stage2_decomposition_payload(model_dump(decomposition))
+            modules_artifact.modules = rebuilt.modules
+            self._write_modules_payload(model_dump(modules_artifact))
+            if active is not None:
                 active.input_fingerprint = self._stage3_fingerprint(modules_artifact, repo_skeleton, decomposition)
                 self._write_module_skeletons_payload(model_dump(active))
         self.stage3.source_update_callback = update_sources
@@ -700,7 +710,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             artifact = validate_model(Stage1ContractsArtifact, payload)
             if artifact.planning_policy_version != PLANNING_POLICY_VERSION or artifact.input_fingerprint != self._stage1_fingerprint(task):
                 raise ValueError("Stage1 planning policy/source fingerprint changed; replanning required")
@@ -756,7 +766,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                artifact = validate_model(GlobalTemporalFactsArtifact, json.load(f))
+                artifact = validate_model(GlobalTemporalFactsArtifact, unpack_artifact(json.load(f)))
             if artifact.input_fingerprint != expected_input_fingerprint:
                 raise ValueError("global temporal facts input fingerprint mismatch")
             return artifact
@@ -829,7 +839,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                artifact = validate_model(ArchitectureTimingContractArtifact, json.load(f))
+                artifact = validate_model(ArchitectureTimingContractArtifact, unpack_artifact(json.load(f)))
             if artifact.input_fingerprint != expected_input_fingerprint:
                 raise ValueError("architecture timing input fingerprint mismatch")
             quality_errors = self.stage2_temporal.validate_quality(
@@ -886,13 +896,13 @@ class PlannerRunner:
             skeleton_record = record_by_module[module_name]
             skeleton_path = self.output_root / skeleton_record.export_file
             with open(skeleton_path, "r", encoding="utf-8") as f:
-                skeleton_export = validate_model(ModuleSkeletonExport, json.load(f))
+                skeleton_export = validate_model(ModuleSkeletonExport, unpack_artifact(json.load(f)))
             spec_context: Dict[str, Any] = {}
             if skeleton_record.spec_context_file:
                 spec_context_path = self.output_root / skeleton_record.spec_context_file
                 if spec_context_path.exists():
                     with open(spec_context_path, "r", encoding="utf-8") as f:
-                        spec_context = json.load(f)
+                        spec_context = unpack_artifact(json.load(f))
             module_input_fingerprint = canonical_fingerprint(
                 {
                     "module": module_name,
@@ -952,13 +962,13 @@ class PlannerRunner:
             with open(self.output_root / record.binding_file, "r", encoding="utf-8") as f:
                 bindings_by_module[record.module] = validate_model(
                     ModuleTimingBindingArtifact,
-                    json.load(f),
+                    unpack_artifact(json.load(f)),
                 )
             skeleton_record = record_by_module[record.module]
             with open(self.output_root / skeleton_record.export_file, "r", encoding="utf-8") as f:
                 skeletons_by_module[record.module] = validate_model(
                     ModuleSkeletonExport,
-                    json.load(f),
+                    unpack_artifact(json.load(f)),
                 )
 
         check_input_fingerprint = canonical_fingerprint(
@@ -998,7 +1008,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                artifact = validate_model(Stage3TimingBindingsArtifact, json.load(f))
+                artifact = validate_model(Stage3TimingBindingsArtifact, unpack_artifact(json.load(f)))
             if artifact.input_fingerprint != expected_input_fingerprint:
                 raise ValueError("module timing bindings input fingerprint mismatch")
             for record in artifact.module_binding_files:
@@ -1006,7 +1016,7 @@ class PlannerRunner:
                 if not binding_path.exists():
                     raise FileNotFoundError(f"missing module timing binding: {binding_path}")
                 with open(binding_path, "r", encoding="utf-8") as f:
-                    binding = validate_model(ModuleTimingBindingArtifact, json.load(f))
+                    binding = validate_model(ModuleTimingBindingArtifact, unpack_artifact(json.load(f)))
                 if binding.task_id != artifact.task_id or binding.module != record.module:
                     raise ValueError(f"invalid module timing binding identity at {binding_path}")
             return artifact
@@ -1033,7 +1043,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                artifact = validate_model(TimingBindingCheckArtifact, json.load(f))
+                artifact = validate_model(TimingBindingCheckArtifact, unpack_artifact(json.load(f)))
             if artifact.input_fingerprint != expected_input_fingerprint:
                 raise ValueError("timing binding check input fingerprint mismatch")
             return artifact
@@ -1065,7 +1075,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             artifact = validate_model(Stage2RepoSkeletonArtifact, payload)
             if artifact.schema_version != "repo_skeleton_v2":
                 raise ValueError("legacy repository skeleton requires Stage2 replanning")
@@ -1109,7 +1119,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             artifact = validate_model(Stage2DecompositionArtifact, payload)
             if artifact.schema_version != "stage2_decomposition_v2":
                 raise ValueError("legacy responsibility decomposition requires Stage2 replanning")
@@ -1148,7 +1158,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             artifact = validate_model(Stage3ModuleSkeletonArtifact, payload)
             if artifact.schema_version != "stage3_skeleton_json_v3":
                 raise ValueError("legacy Stage3 artifact requires replanning")
@@ -1177,7 +1187,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             artifact = validate_model(Stage4SpecBlocksArtifact, payload)
             if artifact.planning_policy_version != PLANNING_POLICY_VERSION or artifact.input_fingerprint != self._spec_blocks_fingerprint(partial_artifacts):
                 raise ValueError("Stage4 spec block planning policy/input changed")
@@ -1213,7 +1223,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             artifact = validate_model(Stage4ModulePlansArtifact, payload)
             if artifact.schema_version != "module_plans_v3":
                 raise ValueError("legacy Stage4 artifact requires replanning")
@@ -1225,14 +1235,14 @@ class PlannerRunner:
             for index, record in enumerate(list(artifact.module_plan_files)):
                 try:
                     plan_path = self.output_root / record.plan_file
-                    plan = ModulePlanArtifact.model_validate_json(plan_path.read_text(encoding="utf-8"))
+                    plan = ModulePlanArtifact.model_validate(read_artifact(plan_path))
                     if plan.module != record.module or plan.schema_version != "module_plan_v3":
                         raise ValueError(f"{plan_path}: invalid module identity or legacy schema")
                     skeleton_record = next(r for r in partial_artifacts["stage3"].module_records if r.module == record.module)
-                    export = ModuleSkeletonExport.model_validate_json((self.output_root / skeleton_record.export_file).read_text())
+                    export = ModuleSkeletonExport.model_validate(read_artifact(self.output_root / skeleton_record.export_file))
                     errors = plan_sidecar_errors(self.output_root, plan, export,
                         "",
-                        partial_artifacts.get("spec_blocks") or Stage4SpecBlocksArtifact.model_validate_json((artifact_path(self.output_root, "spec_blocks.json")).read_text()))
+                        partial_artifacts.get("spec_blocks") or Stage4SpecBlocksArtifact.model_validate(read_artifact(artifact_path(self.output_root, "spec_blocks.json"))))
                 except (OSError, ValueError, KeyError, TypeError, StopIteration) as exc:
                     errors = [str(exc)]
                 if errors:
@@ -1293,7 +1303,7 @@ class PlannerRunner:
             return None
         try:
             with open(path, "r", encoding="utf-8") as f:
-                artifact = validate_model(Stage5CodegenArtifact, self.layout.paths(json.load(f), absolute=True))
+                artifact = validate_model(Stage5CodegenArtifact, self.layout.paths(unpack_artifact(json.load(f)), absolute=True))
             if artifact.input_fingerprint != expected_input_fingerprint:
                 raise ValueError("stage5 codegen input fingerprint mismatch")
             for record in artifact.module_files:
@@ -1386,7 +1396,13 @@ class PlannerRunner:
     @observed('tool', '写入模块规划材料', tool='write_planning_material', registered_tool=False,
               summarize=lambda r: '已写入 '+r.name+'。')
     def _write_json_payload(self, payload: Dict[str, Any], path: Path) -> Path:
-        atomic_write_json(path, payload)
+        from zerorepo.rtl_impl.compact_artifacts import write_artifact
+        relative = path.relative_to(self.output_root).as_posix()
+        if (relative.startswith(("plan/stage2/", "plan/stage3/modules/", "plan/stage4/modules/"))
+                or relative == "plan/stage4/spec_blocks.json"):
+            write_artifact(path, payload)
+        else:
+            atomic_write_json(path, payload)
         return path
 
     @observed('tool', '写入模块骨架文档', tool='write_planning_material', registered_tool=False,
@@ -1452,7 +1468,17 @@ class PlannerRunner:
         stage6_records = []
         debug_records = []
         failed_modules = set()
-        restored_debug = self._restore_debug_generation(task, codegen_stage_inputs)
+        self._verified_debug_records = None
+        debug_restore_pending = False
+        try:
+            restored_debug = self._restore_debug_generation(task, codegen_stage_inputs)
+        except Exception as exc:
+            # A publication/cache failure must not trigger a remerge of RTL
+            # whose source lineage was already verified. Check that live tree
+            # again below and keep its immutable accepted snapshot intact.
+            restored_debug = self._verified_debug_records
+            debug_restore_pending = bool(restored_debug)
+            self.logger.warning("[rtl_module_planner] Debug restore publication deferred; continuing available work: %s", exc)
         stage5_inputs = codegen_stage_inputs
         if restored_debug:
             stage5_inputs = {**codegen_stage_inputs, "_stage5_dependency_files": {
@@ -1462,12 +1488,7 @@ class PlannerRunner:
         for module_name in spec_blocks.module_order:
             blocked_by = sorted(set(children_by_module.get(module_name, [])) & failed_modules)
             if blocked_by:
-                reason = f"Dependency modules failed: {blocked_by}"
-                stage5_records.append(ModuleCodegenRecord(module=module_name, status="blocked", error=reason))
-                stage6_records.append(ModuleMergeRecord(module=module_name, status="blocked", error=reason))
-                debug_records.append(ModuleDebugResult(module=module_name, status="skipped", reason=reason))
-                failed_modules.add(module_name)
-                continue
+                self.logger.warning("[rtl_module_planner] %s has missing dependencies %s; continuing from planned interfaces", module_name, blocked_by)
             stage5_record = (restored_debug.get(module_name) if restored_debug else
                             self._reuse_stage5_fragment_if_valid(module_name, stage5_inputs, task))
             if stage5_record is not None:
@@ -1493,21 +1514,28 @@ class PlannerRunner:
                     )
             stage5_records.append(stage5_record)
             if stage5_record.status != "completed":
-                failed_modules.add(module_name)
-                reason = f"Stage5 {stage5_record.status}: {stage5_record.error}"
-                stage6_records.append(ModuleMergeRecord(module=module_name, status="blocked", error=reason, fragment_file=stage5_record.workspace_file))
-                debug_records.append(ModuleDebugResult(module=module_name, status="skipped", reason=reason))
-                continue
-            stage6_record = self._reuse_stage6_merge_if_valid(
-                module_name, stage5_record, codegen_stage_inputs,
-                allow_pending_syntax=getattr(self, "_allow_debug_generation_reuse", False),
-            )
+                self.logger.warning("[rtl_module_planner] %s has incomplete fragments; Stage6 will attempt planned missing behavior", module_name)
+            try:
+                if debug_restore_pending and self.stage6._merged_file(module_name).is_file():
+                    stage6_record = ModuleMergeRecord(module=module_name,
+                        fragment_file=stage5_record.workspace_file,
+                        merged_file=str(self.stage6._merged_file(module_name)),
+                        error="Verified source lineage recovered; debug binding publication pending")
+                else:
+                    stage6_record = self._reuse_stage6_merge_if_valid(
+                    module_name, stage5_record, codegen_stage_inputs,
+                    allow_pending_syntax=getattr(self, "_allow_debug_generation_reuse", False)) if stage5_record.status == "completed" else None
+            except Exception as exc:
+                self.logger.warning("[rtl_module_planner] Merge cache unavailable for %s: %s", module_name, exc)
+                stage6_record = None
             if stage6_record is not None:
                 self.logger.info(
                     "[rtl_module_planner] Resume reused stage6 merged RTL for module %s from %s",
                     module_name,
                     stage6_record.merged_file,
                 )
+                self.stage6.check_contracts(module_name, stage6_record.merged_file, phase="resumed_merge",
+                    partial_artifacts=codegen_stage_inputs, repair_on_failure=True)
             else:
                 self.logger.info("[rtl_module_planner] Stage6 merging module %s immediately after stage5", module_name)
                 try:
@@ -1589,11 +1617,12 @@ class PlannerRunner:
             ):
                 # Materialize code structure only after the merged module passes
                 # syntax, and before any simulation/system-debug activity.
-                self.kg_service.refresh_repo_files(
-                    changed_paths=[stage6_record.merged_file],
-                    stage="post_stage6_syntax",
-                    filter_to_planned_skeleton=False,
-                )
+                try:
+                    self.kg_service.refresh_repo_files(
+                        changed_paths=[stage6_record.merged_file], stage="post_stage6_syntax",
+                        filter_to_planned_skeleton=False)
+                except Exception as exc:
+                    self.logger.warning("[rtl_module_planner] Code KG refresh failed; continuing: %s", exc)
             self._record_kg_module_result(
                 module_name,
                 stage6_record.merged_file,
@@ -1615,10 +1644,14 @@ class PlannerRunner:
                 )
 
             if Path(stage6_record.merged_file).is_file():
-                atomic_write_json(self._stage6_cache_path(module_name), {
-                    "input_fingerprint": self._stage6_reuse_key(module_name, stage5_record, codegen_stage_inputs),
-                    "merged_fingerprint": fingerprint(Path(stage6_record.merged_file).read_text(encoding="utf-8")),
-                })
+                self.stage6.check_contracts(module_name, stage6_record.merged_file, phase="post_syntax",
+                                           partial_artifacts=codegen_stage_inputs)
+                try:
+                    atomic_write_json(self._stage6_cache_path(module_name), {
+                        "input_fingerprint": self._stage6_reuse_key(module_name, stage5_record, codegen_stage_inputs),
+                        "merged_fingerprint": fingerprint(Path(stage6_record.merged_file).read_text(encoding="utf-8"))})
+                except Exception as exc:
+                    self.logger.warning("[rtl_module_planner] Cache persistence failed; continuing: %s", exc)
 
         stage5_artifact = Stage5CodegenArtifact(
             task_id=task.task_id,
@@ -1632,15 +1665,18 @@ class PlannerRunner:
                 "[rtl_module_planner] Stage5 aggregate quality check has issues (non-fatal): %s",
                 stage5_quality_errors,
             )
-        self._write_stage5_codegen_payload(model_dump(stage5_artifact))
-        self.artifact_sink.record_stage_output(self.stage5.stage_name, stage5_artifact, task)
+        try:
+            self._write_stage5_codegen_payload(model_dump(stage5_artifact))
+            self.artifact_sink.record_stage_output(self.stage5.stage_name, stage5_artifact, task)
+        except Exception as exc:
+            self.logger.warning("[rtl_module_planner] Stage5 manifest/observer unavailable; continuing: %s", exc)
 
-        self._write_planning_kg_consistency_report(
-            repo_skeleton=codegen_stage_inputs.get("stage2"),
-            stage3=codegen_stage_inputs.get("stage3"),
-            stage6_records=stage6_records,
-            debug_records=debug_records,
-        )
+        try:
+            self._write_planning_kg_consistency_report(
+                repo_skeleton=codegen_stage_inputs.get("stage2"), stage3=codegen_stage_inputs.get("stage3"),
+                stage6_records=stage6_records, debug_records=debug_records)
+        except Exception as exc:
+            self.logger.warning("[rtl_module_planner] Planning/code report unavailable; continuing: %s", exc)
 
         repo_skeleton = codegen_stage_inputs.get("stage2")
         top_module = str(getattr(repo_skeleton, "top_module", "") or "")
@@ -1656,7 +1692,10 @@ class PlannerRunner:
                 self.logger.warning("[rtl_module_planner] Modules awaiting syntax repair: %s", pending)
         elif not failed_modules:
             try:
-                self._prepare_debug_generation(task, codegen_stage_inputs, stage6_records)
+                try:
+                    self._prepare_debug_generation(task, codegen_stage_inputs, stage6_records)
+                except Exception as exc:
+                    self.logger.warning("[rtl_module_planner] Debug origin snapshot unavailable; debug continues: %s", exc)
                 system_spec_text = self._build_system_spec_text(task)
                 system_debug_result = self.system_debug_runner.run_system(
                     top_module=top_module,
@@ -1681,7 +1720,10 @@ class PlannerRunner:
                     top_module or "<unknown>",
                     exc,
                 )
-            self._publish_debug_generation(task, codegen_stage_inputs)
+            try:
+                self._publish_debug_generation(task, codegen_stage_inputs)
+            except Exception as exc:
+                self.logger.warning("[rtl_module_planner] Debug binding publication unavailable: %s", exc)
 
         else:
             system_debug_result = SystemDebugRecord(
@@ -1698,7 +1740,7 @@ class PlannerRunner:
             atomic_write_json(latest_debug_path, self.layout.paths(latest_debug))
         elif run_system_debug and latest_debug_path.is_file():
             try:
-                latest_debug = self.layout.paths(json.loads(latest_debug_path.read_text()), absolute=True)
+                latest_debug = self.layout.paths(read_artifact(latest_debug_path), absolute=True)
             except (OSError, ValueError):
                 self.logger.warning("[rtl_module_planner] Latest system debug record is unreadable")
         stage6_artifact = Stage6MergeArtifact(
@@ -1715,8 +1757,23 @@ class PlannerRunner:
                 "[rtl_module_planner] Stage6 aggregate quality check has issues (non-fatal): %s",
                 stage6_quality_errors,
             )
-        self._write_stage6_merge_payload(model_dump(stage6_artifact))
-        self.artifact_sink.record_stage_output(self.stage6.stage_name, stage6_artifact, task)
+        try:
+            self._write_stage6_merge_payload(model_dump(stage6_artifact))
+        except Exception as exc:
+            self.logger.warning("[rtl_module_planner] Stage6 manifest unavailable: %s", exc)
+        for record in stage6_records:
+            if record.merged_file:
+                self.stage6.check_contracts(record.module, record.merged_file, phase="final",
+                                           partial_artifacts=codegen_stage_inputs)
+        try:
+            write_summary(self.stage6.workspace_root, spec_blocks.module_order,
+                          generation_records=stage6_records, fragment_records=stage5_records)
+        except Exception as exc:
+            self.logger.warning("[rtl_module_planner] Contract summary unavailable: %s", exc)
+        try:
+            self.artifact_sink.record_stage_output(self.stage6.stage_name, stage6_artifact, task)
+        except Exception as exc:
+            self.logger.warning("[rtl_module_planner] Stage6 observer unavailable: %s", exc)
         return stage6_artifact
 
     def _write_planning_kg_consistency_report(
@@ -1795,7 +1852,7 @@ class PlannerRunner:
                     export_path = self.output_root / str(record.export_file)
                     if not export_path.exists() or record.module not in passed:
                         continue
-                    export = json.loads(export_path.read_text(encoding="utf-8"))
+                    export = read_artifact(export_path)
                     for block in export.get("structural_blocks") or []:
                         block_kind = str(block.get("block_kind") or "")
                         kinds = actual_kinds.get(record.module, set())
@@ -1897,7 +1954,7 @@ class PlannerRunner:
                     module_name,
                     exc,
                 )
-                raise
+                return
             self.logger.warning(
                 "[rtl_module_planner] RTL KG module result write failed for %s: %s",
                 module_name,
@@ -1961,9 +2018,23 @@ class PlannerRunner:
         for child in getattr(repo_module, "children", []):
             path = Path(dependency_root) / f"{child}.v" if dependency_root else self.stage6._merged_file(child)
             children[child] = path.read_text(encoding="utf-8") if path.is_file() else ""
+        try:
+            plan_path = self.layout.composition_plan(module_name)
+            renames = read_artifact(plan_path).get("renames", {}) if plan_path.is_file() else {}
+        except (OSError, ValueError, AttributeError):
+            renames = {"_invalid_binding_source": True}
         return fingerprint({"layout_version": LAYOUT_VERSION, "policy": REPAIR_POLICY_VERSION, "module": module_name,
                             "fragments": Path(stage5_record.workspace_file).read_text(encoding="utf-8"),
-                            "skeleton": skeleton, "spec": spec, "children": children})
+                            "skeleton": skeleton, "spec": spec, "children": children,
+                            "generation_contract_policy": GENERATION_CONTRACT_VERSION,
+                            "generation_contract": self._generation_contract_fingerprint(module_name),
+                            **({"physical_renames": renames} if renames else {})})
+
+    def _generation_contract_fingerprint(self, module_name):
+        try:
+            return read_artifact(self.layout.generation_contract_bundle(module_name))["contract_fingerprint"]
+        except (OSError, ValueError, KeyError):
+            return "unavailable"
 
     def _debug_generation_binding_path(self):
         return ArtifactLayout(self.output_root).cache("accepted_debug_generation.json")
@@ -1976,9 +2047,9 @@ class PlannerRunner:
         """Verify the private accepted tree and original debug source binding."""
         from zerorepo.rtl_impl.codex_debug.history import tree_manifest, debug_binding
         private = self._debug_generation_private(inputs)
-        state = json.loads((private / "session_state.json").read_text())
-        descriptor = json.loads((private / "run_descriptor.json").read_text())
-        record = json.loads((private / "run_record.json").read_text())
+        state = read_artifact(private / "session_state.json")
+        descriptor = read_artifact(private / "run_descriptor.json")
+        record = read_artifact(private / "run_record.json")
         if not state["run_id"] == descriptor["run_id"] == record["run_id"]:
             raise ValueError("Debug generation run identities disagree")
         binding = debug_binding(top_module=descriptor["top_module"], spec_text=descriptor["spec_text"],
@@ -2007,7 +2078,7 @@ class PlannerRunner:
             workspace = self.stage5.workspace_root
             sources = generation_sources(self.output_root, workspace, inputs, task)
             path = self._debug_generation_binding_path()
-            saved = json.loads(path.read_text()) if path.is_file() else None
+            saved = read_artifact(path) if path.is_file() else None
             names = inputs["spec_blocks"].module_order
             if saved:
                 if (saved.get("version") != "accepted_debug_generation_v1" or
@@ -2021,7 +2092,7 @@ class PlannerRunner:
                 # original output, using the preserved pre-debug launcher tree.
                 origin = private / "launcher_baseline" / "merged"
                 for n in names:
-                    stamp = json.loads(self._stage6_cache_path(n).read_text())
+                    stamp = read_artifact(self._stage6_cache_path(n))
                     fragment = ModuleCodegenRecord(module=n, workspace_file=str(self.stage5._workspace_file(n)))
                     if (stamp["input_fingerprint"] != self._stage6_reuse_key(n, fragment, inputs, origin)
                             or stamp["merged_fingerprint"] != fingerprint((origin / f"{n}.v").read_text())):
@@ -2040,6 +2111,7 @@ class PlannerRunner:
             if not saved:
                 origin = save_origin(workspace, sources, {f"{n}.v": (origin / f"{n}.v").read_text() for n in names})
             verified = True
+            self._verified_debug_records = records
             self._debug_generation_origin = origin
             if current != expected:
                 from .utils.artifact_store import atomic_write_text
@@ -2093,7 +2165,7 @@ class PlannerRunner:
             for n in inputs["spec_blocks"].module_order:
                 path = self._stage6_cache_path(n)
                 if path.is_file():
-                    old = json.loads(path.read_text())
+                    old = read_artifact(path)
                     atomic_write_json(ArtifactLayout(self.output_root).cache("stage6_history") / f"{n}_{fingerprint(old)}.json", old)
                 fragment = ModuleCodegenRecord(module=n, workspace_file=str(self.stage5._workspace_file(n)))
                 atomic_write_json(path, {"input_fingerprint": self._stage6_reuse_key(n, fragment, inputs),
@@ -2118,7 +2190,7 @@ class PlannerRunner:
         if not fragment_file.is_file() or not merged_file.is_file():
             return None
         try:
-            stamp = json.loads(self._stage6_cache_path(module_name).read_text(encoding="utf-8"))
+            stamp = read_artifact(self._stage6_cache_path(module_name))
             if not codegen_stage_inputs:
                 return None
             if stamp["merged_fingerprint"] != fingerprint(merged_file.read_text(encoding="utf-8")):

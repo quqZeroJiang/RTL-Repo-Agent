@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import json
 from pathlib import Path
@@ -670,7 +671,7 @@ def test_degraded_architecture_skips_stage3_timing_llm(tmp_path):
 
     binding_path = output_root / manifest.module_binding_files[0].binding_file
     binding = ModuleTimingBindingArtifact.model_validate(
-        json.loads(binding_path.read_text(encoding="utf-8"))
+        read_artifact(binding_path)
     )
     assert manifest.status == "planned"
     assert binding.signal_bindings == []
@@ -1082,11 +1083,11 @@ def test_stage4_and_stage5_ignore_legacy_timing_bindings_and_emit_empty_compat_f
             legacy[path]=path.read_bytes()
     _,runner,backend,_,_,stage4=scenario(tmp_path,end_stage="stage5",before_run=prepare)
     for record in stage4.module_plan_files:
-        plan=json.loads((runner.output_root/record.plan_file).read_text())
+        plan=read_artifact(runner.output_root/record.plan_file)
         assert all(t["timing_obligation_ids"]==[] and t["logical_value_tags"]==[] for t in plan["subtasks"])
     for path,body in legacy.items(): assert path.read_bytes()==body
     assert not runner.temporal_planning_enabled
-    prompts=[call["user_prompt"] for call in backend.calls if "[CURRENT_SUBTASK]" in call["user_prompt"]]
+    prompts=[call["user_prompt"] for call in backend.calls if '"CURRENT_SUBTASK"' in call["user_prompt"]]
     assert prompts and all("[MODULE_TIMING_BINDING]" not in prompt for prompt in prompts)
 
 

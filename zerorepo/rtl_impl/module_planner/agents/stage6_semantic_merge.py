@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import asyncio
 import json
@@ -92,7 +93,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj = read_artifact(path)
     except Exception:
         return {}
     return obj if isinstance(obj, dict) else {}
@@ -179,7 +180,7 @@ class MergeJournal:
     def write_json(self, relative_path: str, payload: dict[str, Any]) -> Path:
         path = self.root / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
         return path
 
     def snapshot_files(self, *, step: int, label: str, files: list[Path]) -> str:
@@ -224,49 +225,74 @@ class Stage6MergeTools:
 
     @observed('tool', '读取RTL合并所需材料', tool='read_context',
               summarize=lambda r: f'已读取材料，正文{len(r.get("content") or "")}字。' if r.get('status')=='ok' else '材料读取未完成。')
-    def read_merge_context(self, kind: str, max_chars: int = 12000) -> dict[str, Any]:
+    def read_merge_context(self, kind: str, max_chars: int = 12000, *, ids: list[str] | None = None,
+                           cursor: int = 0, index_only: bool = False, snapshot: str | None = None) -> dict[str, Any]:
+        from ..utils.prompt_context import encode, share_repair_context
+        from ..utils.local_repair import fingerprint
         ctx = self.state
-        result: dict[str, Any] = {"status": "ok", "kind": kind, "module": ctx.module_name}
-
+        result = {"status": "ok", "kind": kind, "module": ctx.module_name}
+        values = {"module_plan": ctx.module_plan, "module_skeleton": ctx.module_skeleton,
+                  "spec": ctx.module_spec, "kg_child_context": ctx.kg_child_context,
+                  "global_defines": ctx.global_defines_context}
+        contracts = None
         if kind == "fragments":
-            text = ctx.fragment_file.read_text(encoding="utf-8", errors="replace") if ctx.fragment_file.is_file() else ""
-            result["content"] = _clip(text, max_chars)
-            self.state.observed_fragments = True
-
+            text = ctx.fragment_file.read_text(encoding="utf-8") if ctx.fragment_file.is_file() else ""
         elif kind == "fragment_contracts":
             contracts = _read_json(ctx.contracts_file) if ctx.contracts_file else {}
-            result["contracts"] = contracts
-            self.state.observed_fragments = True
-
-        elif kind == "module_plan":
-            result["content"] = _clip(ctx.module_plan, max_chars)
-
-        elif kind == "module_skeleton":
-            result["content"] = _clip(ctx.module_skeleton, max_chars)
-
-        elif kind == "spec":
-            result["content"] = _clip(ctx.module_spec, max_chars)
-            self.state.observed_spec = True
-
-        elif kind == "kg_child_context":
-            result["content"] = _clip(ctx.kg_child_context, max_chars)
-            self.state.observed_kg_child = True
-
-        elif kind == "global_defines":
-            result["manifest"] = ctx.global_defines_manifest
-            result["required_includes"] = ctx.required_includes
-            result["content"] = _clip(ctx.global_defines_context, max_chars)
-            self.state.observed_global_defines = True
-
+            entries = contracts.get("contracts", [])
+            known = [e.get("subtask_id") for e in entries]
+            result["entry_ids"] = known
+            if ids:
+                if set(ids) - set(known):
+                    return {**result, "status": "unknown_entry_ids"}
+                contracts = {**contracts, "contracts": [e for e in entries if e.get("subtask_id") in ids]}
+                expected = contracts.get("expected_bundle")
+                if isinstance(expected, dict):
+                    contracts["expected_bundle"] = {**expected, "tasks": [t for t in expected.get("tasks", []) if t.get("task_id") in ids]}
+            text = encode(share_repair_context(contracts))
         elif kind == "learned_merge_rules":
             rules = self._load_learned_rules()
-            result["rules"] = rules
-            result["rule_count"] = len(rules)
-
+            return {**result, "rules": rules, "rule_count": len(rules)}
+        elif kind == "composition_plan":
+            plan_path = ctx.artifact_layout.composition_plan(ctx.module_name)
+            text = encode(share_repair_context(read_artifact(plan_path))) if plan_path.is_file() else "{}"
+        elif kind in values:
+            text = values[kind]
         else:
-            result["status"] = "error"
-            result["error"] = f"Unknown kind: {kind}. Valid: fragments, fragment_contracts, module_plan, module_skeleton, spec, kg_child_context, global_defines, learned_merge_rules"
-
+            return {**result, "status": "error", "error": "Unknown context kind"}
+        identity = fingerprint({"kind": kind, "ids": ids, "text": text})
+        result.update(snapshot=identity, total_chars=len(text))
+        if snapshot and snapshot != identity:
+            return {**result, "status": "context_changed", "error": "Restart at cursor=0 for the new snapshot"}
+        if kind == "global_defines":
+            result.update(manifest=ctx.global_defines_manifest, required_includes=ctx.required_includes)
+        if index_only:
+            return {**result, "index_only": True, "next_cursor": 0}
+        cursor, max_chars = max(0, int(cursor)), max(1, min(int(max_chars), 60000))
+        if cursor > len(text):
+            return {**result, "status": "invalid_cursor"}
+        end = min(len(text), cursor + max_chars)
+        result.update(content=text[cursor:end], cursor=cursor, next_cursor=end if end < len(text) else None,
+                      truncated=end < len(text), returned_chars=end - cursor)
+        if contracts is not None and cursor == 0 and end == len(text):
+            # Small legacy reads retain the familiar field without a second copy.
+            result.pop("content")
+            result["contracts"] = share_repair_context(contracts)
+        coverage = getattr(self, "_context_coverage", {})
+        intervals = coverage.setdefault(identity, [])
+        intervals.append((cursor, end))
+        complete_until = 0
+        for lo, hi in sorted(intervals):
+            if lo > complete_until:
+                break
+            complete_until = max(complete_until, hi)
+        self._context_coverage = coverage
+        result["complete"] = complete_until == len(text)
+        if result["complete"]:
+            flags = {"fragments": "observed_fragments", "spec": "observed_spec",
+                     "global_defines": "observed_global_defines", "kg_child_context": "observed_kg_child"}
+            if kind in flags:
+                setattr(ctx, flags[kind], True)
         return result
 
     def _load_learned_rules(self) -> list[dict[str, Any]]:
@@ -280,7 +306,7 @@ class Stage6MergeTools:
             if report_path.stem == self.state.module_name:
                 continue
             try:
-                report = json.loads(report_path.read_text(encoding="utf-8"))
+                report = read_artifact(report_path)
             except Exception:
                 continue
             if not isinstance(report, dict):
@@ -475,6 +501,18 @@ class Stage6MergeTools:
             "warnings": warnings[:50],
             "structure": structure,
         }
+        # Independent evidence is returned to the tool loop, rather than trusting
+        # model-reported fragment writes. It is non-blocking after repair budget.
+        try:
+            from ..schemas.generation_contracts import ModuleContractBundle
+            from ..utils.contract_analysis import analyze_rtl
+            from ..utils.generation_contracts import check_observed, binding_view
+            bundle = ModuleContractBundle.model_validate(read_artifact(self.state.artifact_layout.generation_contract_bundle(self.state.module_name)))
+            bundle, _ = binding_view(self.state.artifact_layout, bundle)
+            observed = analyze_rtl(self._read_target(target), full_module=True)
+            result["contract_checks"] = check_observed(bundle, observed, phase="merge_draft").model_dump()
+        except Exception as exc:
+            result["contract_check_error"] = f"{type(exc).__name__}: {exc}"
         self.state.last_static_check = result
         return result
 
@@ -823,6 +861,7 @@ class Stage6MergeRunner:
         self._state: SemanticMergeState = tools.state
         self._readonly_calls_since_action = 0
         self._max_readonly_calls = 16
+        self._context_page_progress = {}
 
         # 构建 AgentScope Toolkit
         toolkit = Toolkit()
@@ -837,6 +876,7 @@ class Stage6MergeRunner:
                         "enum": [
                             "fragments",
                             "fragment_contracts",
+                            "composition_plan",
                             "module_plan",
                             "module_skeleton",
                             "spec",
@@ -846,6 +886,9 @@ class Stage6MergeRunner:
                         ],
                     },
                     "max_chars": {"type": "integer"},
+                    "ids": {"type": ["array", "null"], "items": {"type": "string"}},
+                    "cursor": {"type": "integer"}, "index_only": {"type": "boolean"},
+                    "snapshot": {"type": ["string", "null"]},
                 },
                 ["kind"],
             ),
@@ -935,19 +978,20 @@ class Stage6MergeRunner:
     def reset(self) -> None:
         clear_memory_safely(self._agent)
         self._readonly_calls_since_action = 0
+        self._context_page_progress = {}
 
     # ---- ToolResponse 包装 ----
 
-    def _tool_response(self, name: str, payload: dict[str, Any]) -> ToolResponse:
+    def _tool_response(self, name: str, payload: dict[str, Any], *, count_read: bool = True) -> ToolResponse:
         if self._state.journal is not None:
             self._state.journal.append_jsonl(
                 "merge_trace.jsonl",
                 {"role": "tool", "tool_name": name, "tool_result": payload},
             )
-        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if name in self.ACTION_TOOLS:
             self._readonly_calls_since_action = 0
-        elif name in self.READONLY_TOOLS:
+        elif name in self.READONLY_TOOLS and count_read:
             self._readonly_calls_since_action += 1
         return ToolResponse(content=[{"type": "text", "text": text}])
 
@@ -969,12 +1013,19 @@ class Stage6MergeRunner:
 
     # ---- AgentScope 工具方法（async，被 Toolkit 调用） ----
 
-    async def read_merge_context(self, kind: str, max_chars: int = 12000) -> ToolResponse:
-        blocked = self._readonly_budget_exceeded_response("read_merge_context")
-        if blocked is not None:
-            return blocked
-        result = await asyncio.to_thread(self.tools.read_merge_context, kind, max_chars)
-        return self._tool_response("read_merge_context", result)
+    async def read_merge_context(self, kind: str, max_chars: int = 12000, *, ids: list[str] | None = None,
+                                 cursor: int = 0, index_only: bool = False, snapshot: str | None = None) -> ToolResponse:
+        key = (kind, tuple(ids or ()), snapshot)
+        continuation = cursor > 0 and self._context_page_progress.get(key) == cursor
+        if not continuation:
+            blocked = self._readonly_budget_exceeded_response("read_merge_context")
+            if blocked is not None:
+                return blocked
+        result = await asyncio.to_thread(self.tools.read_merge_context, kind, max_chars,
+            ids=ids, cursor=cursor, index_only=index_only, snapshot=snapshot)
+        if result.get("status") == "ok" and result.get("next_cursor") is not None and not index_only:
+            self._context_page_progress[(kind, tuple(ids or ()), result.get("snapshot"))] = result["next_cursor"]
+        return self._tool_response("read_merge_context", result, count_read=not continuation)
 
     async def inspect_rtl_structure(self, target: str = "draft") -> ToolResponse:
         blocked = self._readonly_budget_exceeded_response("inspect_rtl_structure")

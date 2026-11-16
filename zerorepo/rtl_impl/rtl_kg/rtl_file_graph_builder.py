@@ -783,14 +783,15 @@ class RTLFileGraphBuilder:
                     )
 
                 # Ports (header)
-                ports = extract_module_header_ports(m_text)
+                from .structure import ports_for_module
+                ports = ports_for_module(src, n)
                 port_map: Dict[str, KnowledgeGraphNode] = {}
                 for pname, attrs in ports:
                     p_uid = make_uid(self.repo_uid, "port", mname, pname, rel_path)
                     pnode = KnowledgeGraphNode(
                         uid=p_uid,
                         repo_uid=self.repo_uid,
-                        node=PortNode(name=pname, path=rel_path, sl=None, el=None, attrs={"module": mname, **attrs}),
+                        node=PortNode(name=pname, path=rel_path, sl=attrs.get("sl"), el=attrs.get("el"), attrs={"module": mname, **attrs}),
                     )
                     created_nodes.append(pnode)
                     created_edges.append(
@@ -1040,165 +1041,45 @@ class RTLFileGraphBuilder:
                                 )
                             )
 
-                    # Module instantiation
-                    if ctype in {"module_instantiation", "module_instance"} or "module_instantiation" in ctype:
-                        inst_text = src[c.start_byte : c.end_byte].decode("utf-8", errors="ignore")
-                        # very naive parse: <modref> [#(...)] <instname> ( ... )
-                        # (works well for common single-instance statement)
-                        inst_text_nc = strip_comments_keep_len(inst_text)
-                        # module ref = first ident after optional attributes
-                        modref_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_$]*)\b", inst_text_nc)
-                        if not modref_m:
-                            continue
-                        modref = modref_m.group(1)
-                        # find inst name after modref (+ optional #(...))
-                        rest = inst_text_nc[modref_m.end() :]
-                        # skip parameter override
-                        hash_idx = rest.find("#")
-                        if hash_idx >= 0:
-                            # find "(...)" after '#'
-                            p_open = rest.find("(", hash_idx)
-                            if p_open >= 0:
-                                p_close = find_balanced(rest, p_open)
-                                if p_close is not None:
-                                    rest = rest[p_close + 1 :]
-
-                        # instname = pick_last_ident(rest)
-                        inst_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_$]*)\b", rest)
-                        instname = inst_m.group(1) if inst_m else None
-                        if not instname:
-                            continue
-
-                        inst_sl = c.start_point[0] + 1
-                        inst_el = c.end_point[0] + 1
-                        i_uid = make_uid(self.repo_uid, "inst", mname, instname, rel_path, str(inst_sl), str(inst_el))
-                        inode = KnowledgeGraphNode(
-                            uid=i_uid,
-                            repo_uid=self.repo_uid,
-                            node=InstanceNode(
-                                name=instname,
-                                path=rel_path,
-                                sl=inst_sl,
-                                el=inst_el,
-                                attrs={"module": mname, "module_ref": modref},
-                            ),
-                        )
-                        created_nodes.append(inode)
-                        created_edges.append(
-                            KnowledgeGraphEdge(
-                                source=mod,
-                                target=inode,
-                                type=KnowledgeGraphEdgeType.instantiates,
-                                props={"eid": make_eid(mod_uid, "INSTANTIATES", i_uid)},
-                            )
-                        )
-
-                        # Extract connections inside the first (...) after instname
-                        # We parse text after instname occurrence
-                        kpos = inst_text_nc.find(instname)
-                        if kpos >= 0:
-                            conn_open = inst_text_nc.find("(", kpos + len(instname))
-                            if conn_open >= 0:
-                                conn_close = find_balanced(inst_text_nc, conn_open)
-                                if conn_close is not None:
-                                    conn_body = inst_text_nc[conn_open + 1 : conn_close]
-                                    conn_items = split_top_level_commas(conn_body)
-                                    ord_idx = 0
-                                    for ci in conn_items:
-                                        ci = ci.strip()
-                                        if not ci:
-                                            continue
-                                        # named: .port(expr)
-                                        nm = re.match(r"^\.\s*([A-Za-z_][A-Za-z0-9_$]*)\s*\((.*)\)\s*$", ci, flags=re.S)
-                                        if nm:
-                                            formal = nm.group(1)
-                                            expr = nm.group(2).strip()
-                                            # classify target
-                                            expr_name = pick_last_ident(expr)
-                                            tgt_node = None
-                                            t = "expr"
-                                            x_short = re.sub(r"\s+", " ", expr)[:120]
-                                            h = short_hash(expr)
-                                            if expr_name and expr_name in smap:
-                                                tgt_node = smap[expr_name]
-                                                t = "signal"
-                                            elif expr_name and expr_name in port_map:
-                                                tgt_node = port_map[expr_name]
-                                                t = "port"
-                                            else:
-                                                # create Expr node (dedup within file by hash)
-                                                e_uid = make_uid(self.repo_uid, "expr", mname, rel_path, h)
-                                                tgt_node = KnowledgeGraphNode(
-                                                    uid=e_uid,
-                                                    repo_uid=self.repo_uid,
-                                                    node=ExprNode(attrs={"module": mname, "text_short": x_short, "text_hash": h}),
-                                                )
-                                                # Add only once
-                                                if all(n.uid != e_uid for n in created_nodes):
-                                                    created_nodes.append(tgt_node)
-
-                                            created_edges.append(
-                                                KnowledgeGraphEdge(
-                                                    source=inode,
-                                                    target=tgt_node,
-                                                    type=KnowledgeGraphEdgeType.connects,
-                                                    props={
-                                                        "eid": make_eid(i_uid, "CONNECTS", tgt_node.uid, formal),
-                                                        "p": formal,
-                                                        "by": "named",
-                                                        "t": t,
-                                                        "x": x_short,
-                                                        "h": h,
-                                                        "path": rel_path,
-                                                        "sl": inst_sl,
-                                                        "el": inst_el,
-                                                    },
-                                                )
-                                            )
-                                        else:
-                                            # positional: (expr1, expr2, ...)
-                                            expr = ci
-                                            expr_name = pick_last_ident(expr)
-                                            tgt_node = None
-                                            t = "expr"
-                                            x_short = re.sub(r"\s+", " ", expr)[:120]
-                                            h = short_hash(expr)
-                                            if expr_name and expr_name in smap:
-                                                tgt_node = smap[expr_name]
-                                                t = "signal"
-                                            elif expr_name and expr_name in port_map:
-                                                tgt_node = port_map[expr_name]
-                                                t = "port"
-                                            else:
-                                                e_uid = make_uid(self.repo_uid, "expr", mname, rel_path, h)
-                                                tgt_node = KnowledgeGraphNode(
-                                                    uid=e_uid,
-                                                    repo_uid=self.repo_uid,
-                                                    node=ExprNode(attrs={"module": mname, "text_short": x_short, "text_hash": h}),
-                                                )
-                                                if all(n.uid != e_uid for n in created_nodes):
-                                                    created_nodes.append(tgt_node)
-
-                                            created_edges.append(
-                                                KnowledgeGraphEdge(
-                                                    source=inode,
-                                                    target=tgt_node,
-                                                    type=KnowledgeGraphEdgeType.connects,
-                                                    props={
-                                                        "eid": make_eid(i_uid, "CONNECTS", tgt_node.uid, f"@{ord_idx}"),
-                                                        "p": f"$pos{ord_idx}",
-                                                        "by": "positional",
-                                                        "ord": ord_idx,
-                                                        "t": t,
-                                                        "x": x_short,
-                                                        "h": h,
-                                                        "path": rel_path,
-                                                        "sl": inst_sl,
-                                                        "el": inst_el,
-                                                    },
-                                                )
-                                            )
-                                            ord_idx += 1
+                # AST instance enumeration includes multiple instances in one declaration.
+                from .structure import instances_for_module
+                for inst in instances_for_module(src, n):
+                    instname = inst["name"]
+                    i_uid = make_uid(self.repo_uid, "inst", mname, instname, rel_path,
+                                     str(inst["sl"]), str(inst["el"]))
+                    inode = KnowledgeGraphNode(uid=i_uid, repo_uid=self.repo_uid,
+                        node=InstanceNode(name=instname, path=rel_path, sl=inst["sl"], el=inst["el"],
+                            attrs={"module": mname, "module_ref": inst["module_ref"],
+                                   "source_path": rel_path, "resolution_status": inst["resolution_status"],
+                                   "diagnostics": inst["diagnostics"]}))
+                    created_nodes.append(inode)
+                    created_edges.append(KnowledgeGraphEdge(source=mod, target=inode,
+                        type=KnowledgeGraphEdgeType.instantiates,
+                        props={"eid": make_eid(mod_uid, "INSTANTIATES", i_uid)}))
+                    for conn in inst["connections"]:
+                        expr = conn["x"]
+                        plain = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", expr.strip())
+                        target = (smap.get(expr) or port_map.get(expr)) if plain else None
+                        target_kind = "signal" if expr in smap else "port"
+                        if target is None:
+                            target_kind = "expr"
+                            e_uid = make_uid(self.repo_uid, "expr", mname, rel_path, short_hash(expr))
+                            target = KnowledgeGraphNode(uid=e_uid, repo_uid=self.repo_uid,
+                                node=ExprNode(attrs={"module": mname, "text_short": expr[:120],
+                                    "text": expr, "text_hash": short_hash(expr), "references": conn["references"]}))
+                            if all(item.uid != e_uid for item in created_nodes):
+                                created_nodes.append(target)
+                            for reference in conn["references"]:
+                                symbol = smap.get(reference) or port_map.get(reference) or pmap.get(reference)
+                                if symbol:
+                                    created_edges.append(KnowledgeGraphEdge(source=target, target=symbol,
+                                        type=KnowledgeGraphEdgeType.references,
+                                        props={"eid": make_eid(e_uid, "REFERENCES", symbol.uid)}))
+                        created_edges.append(KnowledgeGraphEdge(source=inode, target=target,
+                            type=KnowledgeGraphEdgeType.connects,
+                            props={"eid": make_eid(i_uid, "CONNECTS", target.uid, conn["p"]),
+                                   **conn, "t": target_kind, "h": short_hash(expr), "path": rel_path,
+                                   "source_path": rel_path, "resolution_status": inst["resolution_status"]}))
 
             # Package declarations (SystemVerilog, best-effort)
             if ntype in {'package_declaration', 'package'} or ('package' in ntype and 'declaration' in ntype):

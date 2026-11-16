@@ -185,7 +185,7 @@ def test_patch_rejection_diagnostics_are_saved_and_used_in_next_request(tmp_path
     assert len(backend.calls) == 3
 
 
-def test_three_invalid_repairs_keep_the_previous_checkpoint(tmp_path):
+def test_three_invalid_repairs_keep_candidate_and_record_issue_without_aborting(tmp_path):
     task, output, inputs, subtasks = stage5_inputs(tmp_path, count=2)
     good = make_stage5_code_payload(task.task_id, "toy", subtasks[0], "assign y = a;")
     bad = make_stage5_code_payload(task.task_id, "toy", subtasks[1], "assign z = a;")
@@ -193,12 +193,12 @@ def test_three_invalid_repairs_keep_the_previous_checkpoint(tmp_path):
     missing_only = {"patches": [{"target": "contract.writes", "replacement": []}]}
     backend = QueueBackend([good, bad, missing_only, missing_only])
     agent = Stage5Agent(PlannerLLMClient(backend=backend), output_root=output)
-    with pytest.raises(StageGenerationError, match="after 3 attempts"):
-        agent.run_module(task, inputs, "toy")
+    result = agent.run_module(task, inputs, "toy")
+    assert "B2" in result.failed_subtasks
     checkpoint = agent._read_checkpoint("toy", task.task_id)
-    assert len(checkpoint["subtasks"]) == 1
+    assert len(checkpoint["subtasks"]) == 2 and checkpoint["status"] == "in_progress"
     assert checkpoint["subtasks"][0]["artifact"] == SubtaskCodeArtifact.model_validate(good).model_dump()
-    assert "assign z" not in agent._workspace_file("toy").read_text()
+    assert "assign z" in agent._workspace_file("toy").read_text()
 
 
 def test_stage6_reports_failure_reasons_and_checks_paths_only_for_completed(tmp_path):

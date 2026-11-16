@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import time
+from uuid import uuid4
+from contextvars import ContextVar
+import logging
 from typing import Any
 
 from agentscope.formatter import OpenAIChatFormatter
@@ -17,6 +21,14 @@ from agentscope.message import (
 from agentscope.model import ChatModelBase, OpenAIChatModel
 
 from .config import OpenAIConfig
+from .completed_tool_stream import CompletedToolStream
+
+
+class CompletedToolOpenAIChatModel(OpenAIChatModel):
+    async def _parse_openai_stream_response(self, start_datetime, response, structured_model=None):
+        stream = response if structured_model else CompletedToolStream(response)
+        async for item in super()._parse_openai_stream_response(start_datetime, stream, structured_model):
+            yield item
 
 
 def _tool_result_text(formatter: TruncatedFormatterBase, output: Any) -> str:
@@ -246,6 +258,9 @@ class UsageTrackingModel(ChatModelBase):
         )
         self._input_tokens = 0
         self._output_tokens = 0
+        self.request_recorder = None
+        self._transport_context = ContextVar("rtl_model_transport_events", default=None)
+        self._transport_observed = False
 
     @property
     def model_name(self) -> str:  # type: ignore[override]
@@ -285,18 +300,104 @@ class UsageTrackingModel(ChatModelBase):
         self._input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
         self._output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
 
+    def observe_transport_requests(self):
+        """Observe SDK retries without changing their policy or request content."""
+        if self._transport_observed:
+            return
+        client = getattr(getattr(self._base_model, "client", None), "_client", None)
+        hooks = getattr(client, "event_hooks", None)
+        if not isinstance(hooks, dict):
+            return
+        async def request_hook(request):
+            events = self._transport_context.get()
+            if events is not None:
+                request.extensions["rtl_usage_event"] = len(events)
+                events.append({"started": time.monotonic()})
+        async def response_hook(response):
+            events = self._transport_context.get()
+            index = response.request.extensions.get("rtl_usage_event")
+            if events is not None and isinstance(index, int) and index < len(events):
+                events[index].update(http_status=response.status_code,
+                    response_seconds=time.monotonic() - events[index]["started"])
+        hooks.setdefault("request", []).append(request_hook)
+        hooks.setdefault("response", []).append(response_hook)
+        self._transport_observed = True
+
     async def __call__(self, *args: Any, **kwargs: Any):  # type: ignore[override]
-        res = await self._base_model(*args, **kwargs)
+        started = time.monotonic()
+        request_id = uuid4().hex
+        last, error = None, None
+        transport_events = []
+        def finish():
+            usage = getattr(last, "usage", None)
+            self._accumulate_usage(usage)
+            if self.request_recorder is None:
+                return
+            def get(obj, key):
+                return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+            normalized = None
+            if usage is not None:
+                metadata = get(usage, "metadata")
+                cached = get(get(metadata, "prompt_tokens_details"), "cached_tokens")
+                reasoning = get(get(metadata, "completion_tokens_details"), "reasoning_tokens")
+                normalized = {"input_tokens": get(usage, "input_tokens"), "output_tokens": get(usage, "output_tokens"),
+                    "cache_read_input_tokens": cached if cached is not None else get(metadata, "prompt_cache_hit_tokens"),
+                    "reasoning_tokens": reasoning if reasoning is not None else get(metadata, "reasoning_tokens")}
+            messages = kwargs.get("messages", args[0] if args else [])
+            serialize = lambda v: json.dumps(v, ensure_ascii=False, default=str, separators=(",", ":"))
+            base = {"request_id": request_id,
+                "input_chars": len(serialize(messages)) + len(serialize(kwargs.get("tools", []))),
+                "usage_scope": "http_attempt" if self._transport_observed else "agentscope_model_call",
+                "sdk_transport_retries_observed": self._transport_observed}
+            attempts = transport_events if self._transport_observed else [{}]
+            if not attempts:
+                attempts = [{}]  # Local rejection consumed no HTTP attempt.
+            try:
+                for i, event in enumerate(attempts):
+                    final = i == len(attempts) - 1
+                    self.request_recorder({**base,
+                        "transport_attempt": i + 1 if transport_events or not self._transport_observed else 0,
+                        "status": ("failed" if error else "completed") if final else "retrying",
+                        "usage": normalized if final else None,
+                        "http_status": event.get("http_status"),
+                        "output_chars": len(serialize(getattr(last, "content", []))) if final and last else 0,
+                        "elapsed_seconds": (time.monotonic() - event.get("started", started) if final else event.get("response_seconds", 0)),
+                        "error_type": type(error).__name__ if final and error else None})
+            except Exception:
+                logging.getLogger(__name__).exception("Model usage recording failed; generated response is preserved")
+        token = self._transport_context.set(transport_events)
+        try:
+            res = await self._base_model(*args, **kwargs)
+        except BaseException as exc:
+            error = exc
+            finish()
+            raise
+        finally:
+            self._transport_context.reset(token)
         if self._base_model.stream:
             async def _gen():
-                seen_usage = False
-                async for chunk in res:
-                    if (not seen_usage) and getattr(chunk, "usage", None):
-                        self._accumulate_usage(chunk.usage)
-                        seen_usage = True
-                    yield chunk
+                nonlocal last, error
+                usage_seen = None
+                token = self._transport_context.set(transport_events)
+                try:
+                    async for chunk in res:
+                        # Streaming snapshots are cumulative. Record the last
+                        # usage-bearing response exactly once per model call.
+                        if getattr(chunk, "usage", None):
+                            usage_seen = chunk.usage
+                        last = chunk
+                        yield chunk
+                    if last is not None and usage_seen is not None:
+                        last.usage = usage_seen
+                except BaseException as exc:
+                    error = exc
+                    raise
+                finally:
+                    self._transport_context.reset(token)
+                    finish()
             return _gen()
-        self._accumulate_usage(getattr(res, "usage", None))
+        last = res
+        finish()
         return res
 
     def __getattr__(self, name: str) -> Any:
@@ -328,7 +429,7 @@ def make_openai_model(cfg: OpenAIConfig) -> ChatModelBase:
     if cfg.base_url:
         client_args["base_url"] = cfg.base_url
 
-    base_model = OpenAIChatModel(
+    base_model = CompletedToolOpenAIChatModel(
         model_name=cfg.model,
         api_key=cfg.api_key,
         stream=cfg.stream,

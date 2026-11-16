@@ -1,5 +1,6 @@
 """Traceability, mutation rejection and end-to-end fake-model acceptance."""
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import read_artifact
 
 import json
 from pathlib import Path
@@ -59,6 +60,7 @@ def scenario(tmp_path, *, end_stage="stage4", before_run=None, artifacts=None):
     responses = [make_stage1_fact_payload(spec), draft_ledger,
                  *[make_stage2_candidate_payload(style, complete=(style == "balanced"))
                    for style in ("conservative", "balanced", "modular")]]
+    module_frames = {}
     for name, ru in zip(("aes_key_expand_128", "aes_cipher_top"), normalized.responsibilities):
         doc = make_stage3_module_skeleton_doc(name, spec).replace("# MODULE_SKELETON_DOC v1", "# MODULE_SKELETON_DOC v2", 1)
         obligations = [{"obligation_id": "OB_" + a.role.upper(), "parent_responsibility_id": ru.responsibility_id,
@@ -72,6 +74,7 @@ def scenario(tmp_path, *, end_stage="stage4", before_run=None, artifacts=None):
         from zerorepo.rtl_impl.module_planner.utils.evidence import evidence_id
         export = parse_module_skeleton_doc(doc, expected_module=name, expected_file_path=f"generate/rtl/{name}.v",
             source_refs=SourceRefs(module_contract_ref=f"module_contracts_v2::{name}", repo_skeleton_ref=f"repo_skeleton_v2::{name}", module_spec_file=str(spec)))
+        module_frames[name] = export.module_frame
         draft_obligations = []
         for o in obligations:
             item = dict(o)
@@ -92,10 +95,39 @@ def scenario(tmp_path, *, end_stage="stage4", before_run=None, artifacts=None):
     plans = [make_stage4_module_plan_payload("aes_key_expand_128"), make_stage4_module_plan_payload("aes_cipher_top", top_module=True)]
     if end_stage in {"stage5", "stage6"}:
         for plan in plans:
+            from zerorepo.rtl_impl.port_contracts import ansi_module_ports
             responses.extend(make_stage5_code_payload(task.task_id, plan["module"], t) for t in plan["subtasks"])
             if end_stage == "stage6":
-                responses.extend([make_merge_context_retrieval_payload(plan["module"]), make_stage6_module_code(plan["module"])])
-    backend = QueueBackend(responses)
+                # A merge fixture must preserve its actual planned interface;
+                # the old generic a/y envelope now correctly fails contracts.
+                frame = module_frames[plan["module"]]
+                outputs = [p for p in ansi_module_ports(frame) if p.direction == "output"]
+                merged = frame.rsplit("endmodule", 1)[0] + "\n" + "\n".join(
+                    f"assign {p.name} = ld;" for p in outputs) + "\nendmodule\n"
+                responses.extend([make_merge_context_retrieval_payload(plan["module"]), merged])
+    class ContractPlanningBackend(QueueBackend):
+        def complete(self, *, system_prompt, user_prompt, images=None):
+            if user_prompt.startswith(("Refine generation contracts BEFORE", "Refine behavior for ONE task")):
+                self.calls.append({"mode": "complete", "system_prompt": system_prompt,
+                                   "user_prompt": user_prompt, "images": list(images or [])})
+                from zerorepo.rtl_impl.module_planner.utils.prompt_context import SHARED_INPUT_MARKER, expand_shared_context
+                context = (expand_shared_context(json.loads(user_prompt.split(SHARED_INPUT_MARKER, 1)[1]))["INPUT"]
+                    if SHARED_INPUT_MARKER in user_prompt else json.loads(user_prompt.split("\nINPUT\n", 1)[1]))
+                # Layout/recovery fixtures intentionally leave implementation
+                # bindings unspecified. Route new bounded refinement turns
+                # independently so they cannot consume queued RTL responses.
+                if user_prompt.startswith("Refine generation contracts BEFORE"):
+                    return {"symbols": [], "tasks": [{"task_id": t["task_id"], "binding_complete": False,
+                        "unresolved": ["Fixture bindings are unspecified"]} for t in context["tasks"]]}
+                return {"obligations": [{"obligation_id": o["obligation_id"], "relations": [],
+                    "unverified_reason": "Fixture does not define an executable reference"}
+                    for o in context["primary_obligations"]]}
+            if user_prompt.startswith(("Return a complete CompositionPlan JSON.", "Return a CompositionDecisionPatch JSON")):
+                self.calls.append({"mode": "complete", "system_prompt": system_prompt,
+                                   "user_prompt": user_prompt, "images": list(images or [])})
+                return {"actions": [], "renames": {}}
+            return super().complete(system_prompt=system_prompt, user_prompt=user_prompt, images=images)
+    backend = ContractPlanningBackend(responses)
     runner = PlannerRunner(output_root=tmp_path / "case", llm_backend=backend, artifacts=artifacts)
     if before_run:
         before_run(runner)
@@ -103,7 +135,7 @@ def scenario(tmp_path, *, end_stage="stage4", before_run=None, artifacts=None):
     inputs = runner._current_planning_inputs
     root = runner.output_root
     stage3 = runner._read_module_skeletons_if_valid()
-    stage4 = result if end_stage == "stage4" else runner.stage4_module_plans.output_model.model_validate_json((artifact_path(root, "module_plans.json")).read_text())
+    stage4 = result if end_stage == "stage4" else runner.stage4_module_plans.output_model.model_validate(read_artifact(artifact_path(root, "module_plans.json")))
     return task, runner, backend, inputs, stage3, stage4
 
 
@@ -147,10 +179,10 @@ def test_pipeline_to_stage5_has_complete_trace_and_consumes_contracts(tmp_path):
     assert result["counts"]["state_objects"] == 2
     assert result["counts"]["obligations"] == 8
     _, runner, backend, _, _, _ = case
-    prompts = [c["user_prompt"] for c in backend.calls if "[CURRENT_SUBTASK]" in c["user_prompt"]]
+    prompts = [c["user_prompt"] for c in backend.calls if '"CURRENT_SUBTASK"' in c["user_prompt"]]
     assert prompts and any('"OB_RESET"' in p and '"OB_HOLD"' in p and '"task_contract"' in p for p in prompts)
     assert (artifact_path(runner.output_root, "planning_gate_report.json")).is_file()
-    assert json.loads((runner.output_root / "plan/stage4/modules/aes_cipher_top/plan.json").read_text())["subtasks"][0]["task_contract"]["support_only"]
+    assert read_artifact(runner.output_root / "plan/stage4/modules/aes_cipher_top/plan.json")["subtasks"][0]["task_contract"]["support_only"]
 
 
 def test_source_owned_module_evidence_and_soft_risks(case):
@@ -168,7 +200,7 @@ def test_source_owned_module_evidence_and_soft_risks(case):
 
 def test_inferred_module_gets_assigned_fact_evidence_without_matching_spec_name(case):
     _, runner, _, inputs, _, _ = case
-    stage1 = Stage1ContractsArtifact.model_validate_json((artifact_path(runner.output_root, "contracts.json")).read_text())
+    stage1 = Stage1ContractsArtifact.model_validate(read_artifact(artifact_path(runner.output_root, "contracts.json")))
     decomposition = inputs["stage2_decomposition"].model_copy(deep=True)
     repo = inputs["stage2"].model_copy(deep=True)
     evidence = next(f for f in stage1.fact_ledger.facts if f.module == "aes_cipher_top")
@@ -225,7 +257,7 @@ def test_runner_gate_blocks_generation_and_preserves_existing_rtl(tmp_path, monk
         def corrupt(*args, **kwargs):
             artifact = original(*args, **kwargs)
             path = runner.output_root / artifact.module_plan_files[0].plan_file
-            plan = json.loads(path.read_text())
+            plan = read_artifact(path)
             plan["subtasks"][2]["obligation_ids"] = []
             write_artifact_text(path, json.dumps(plan))
             return artifact
@@ -236,7 +268,7 @@ def test_runner_gate_blocks_generation_and_preserves_existing_rtl(tmp_path, monk
         scenario(tmp_path, end_stage=end_stage, before_run=inject)
     runner = captured[0]
     assert (runner.stage5.workspace_root / "fragments/existing.v").read_text() == "previous accepted RTL"
-    assert json.loads((artifact_path(runner.output_root, "planning_gate_report.json")).read_text())["status"] == "failed"
+    assert read_artifact(artifact_path(runner.output_root, "planning_gate_report.json"))["status"] == "failed"
 
 
 @pytest.mark.parametrize("mutation,expected", [
@@ -253,7 +285,7 @@ def test_runner_gate_blocks_generation_and_preserves_existing_rtl(tmp_path, monk
 ])
 def test_refinement_rejects_invalid_obligations(case, mutation, expected):
     _, runner, _, inputs, stage3, _ = case
-    export = ModuleSkeletonExport.model_validate_json((runner.output_root / stage3.module_records[0].export_file).read_text())
+    export = ModuleSkeletonExport.model_validate(read_artifact(runner.output_root / stage3.module_records[0].export_file))
     if mutation == "missing_obligations": export.behavioral_obligations = []
     elif mutation == "declaration_owner": export.behavioral_obligations[0].implementation_block_id = "B1"
     elif mutation == "unknown_parent": export.behavioral_obligations[0].parent_responsibility_id = "RU_UNKNOWN"
@@ -291,8 +323,8 @@ def test_one_obligation_entity_repair_preserves_unrelated_design(case):
 
 def test_authoritative_task_metadata_and_generation_topology(case):
     _, runner, _, _, stage3, stage4 = case
-    export = ModuleSkeletonExport.model_validate_json((runner.output_root / stage3.module_records[0].export_file).read_text())
-    plan = ModulePlanArtifact.model_validate_json((runner.output_root / stage4.module_plan_files[0].plan_file).read_text())
+    export = ModuleSkeletonExport.model_validate(read_artifact(runner.output_root / stage3.module_records[0].export_file))
+    plan = ModulePlanArtifact.model_validate(read_artifact(runner.output_root / stage4.module_plan_files[0].plan_file))
     assert not task_errors(plan, export)
     commit = next(t for t in plan.subtasks if "OB_COMMIT" in t.obligation_ids)
     assert len(commit.task_contract.obligations) == 3
@@ -308,18 +340,18 @@ def test_gate_rejects_drift_before_any_codegen(case, component):
     task, runner, backend, inputs, stage3, stage4 = case
     if component == "plan":
         path = runner.output_root / stage4.module_plan_files[0].plan_file
-        value = json.loads(path.read_text()); value["subtasks"][2]["obligation_ids"] = []
+        value = read_artifact(path); value["subtasks"][2]["obligation_ids"] = []
         write_artifact_text(path, json.dumps(value))
     elif component == "export":
         path = runner.output_root / stage3.module_records[0].export_file
-        value = json.loads(path.read_text()); value["behavioral_obligations"] = []
+        value = read_artifact(path); value["behavioral_obligations"] = []
         write_artifact_text(path, json.dumps(value))
     elif component == "source": write_artifact_text(Path(task.spec_md_files[0]), "changed source")
     elif component == "ownership": inputs["stage2"].modules[0].responsibility_ids = []
     elif component == "must_colocate": inputs["stage2_decomposition"].responsibilities[0].dependencies[0].partition_constraint = "must_colocate"
     elif component in {"spec_refs", "target"}:
         path = runner.output_root / stage4.module_plan_files[0].plan_file
-        value = json.loads(path.read_text())
+        value = read_artifact(path)
         value["subtasks"][0][component] = ["BAD"] if component == "spec_refs" else "<block: unknown>"
         write_artifact_text(path, json.dumps(value))
     before = len(backend.calls)
@@ -335,7 +367,7 @@ def test_resume_requires_current_bodies_and_reuses_new_checkpoints(case):
     assert len(backend.calls) == count
     old = fingerprint(artifact_content(runner.output_root, stage3, stage4))
     path = runner.output_root / stage4.module_plan_files[-1].plan_file
-    payload = json.loads(path.read_text()); payload["subtasks"][2]["task_contract"]["obligations"][0]["required_effect"] = "drift"
+    payload = read_artifact(path); payload["subtasks"][2]["task_contract"]["obligations"][0]["required_effect"] = "drift"
     write_artifact_text(path, json.dumps(payload))
     assert fingerprint(artifact_content(runner.output_root, stage3, stage4)) != old
     restored = runner._read_module_plans_if_valid(task, {**inputs, "stage3": stage3})
@@ -351,6 +383,6 @@ def test_legacy_artifacts_are_not_reused(case):
         ("module_skeletons.json", "stage3_skeleton_docs_v1", runner._read_module_skeletons_if_valid),
     ]:
         path = runner.layout.artifact(filename)
-        value = json.loads(path.read_text()); value["schema_version"] = old
+        value = read_artifact(path); value["schema_version"] = old
         write_artifact_text(path, json.dumps(value))
         assert reader() is None

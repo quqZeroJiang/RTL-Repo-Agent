@@ -62,79 +62,14 @@ def _extract_total_mismatches(stdout: str) -> int | None:
     return None
 
 
-def _extract_topmodule_ports(rtl_text: str) -> dict[str, list[str]]:
-    # Very small parser: extract ports from the first "module ... ( ... );".
-    # Supports both ANSI declarations in the port list and common non-ANSI
-    # declarations in the module body.
-    m = re.search(r"\bmodule\b\s+[a-zA-Z_][a-zA-Z0-9_]*\s*\(", rtl_text)
-    if not m:
-        return {"inputs": [], "outputs": []}
-
-    start = m.end()
-    end = rtl_text.find(");", start)
-    if end == -1:
-        return {"inputs": [], "outputs": []}
-
-    portlist = rtl_text[start:end]
-    ports: list[tuple[str, str]] = []
-    for seg in portlist.split(","):
-        seg = seg.strip().strip("()").strip()
-        if not seg:
-            continue
-        mdir = re.search(r"\b(input|output|inout)\b", seg)
-        if not mdir:
-            continue
-        direction = mdir.group(1)
-        names = re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", seg)
-        names = [
-            n
-            for n in names
-            if n
-            not in {
-                "input",
-                "output",
-                "inout",
-                "wire",
-                "logic",
-                "reg",
-                "bit",
-                "signed",
-                "unsigned",
-                "integer",
-                "int",
-            }
-        ]
-        if names:
-            ports.append((direction, names[-1]))
-
-    inputs = {name for d, name in ports if d == "input"}
-    outputs = {name for d, name in ports if d == "output"}
-
-    body = rtl_text[end + 2 :]
-    body_end = body.find("endmodule")
-    if body_end != -1:
-        body = body[:body_end]
-    decl_re = re.compile(
-        r"^\s*(input|output|inout)\b\s*(?:wire|logic|reg|signed|unsigned|\s)*"
-        r"(?:\[[^\]]+\]\s*)?(?P<names>[^;]+);",
-        re.MULTILINE,
-    )
-    for dm in decl_re.finditer(body):
-        direction = dm.group(1)
-        names_text = dm.group("names")
-        for raw_name in names_text.split(","):
-            name_m = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", raw_name.strip())
-            if not name_m:
-                continue
-            name = name_m.group(1)
-            if direction == "input":
-                inputs.add(name)
-            elif direction == "output":
-                outputs.add(name)
-
-    inputs = sorted(inputs)
-    outputs = sorted(outputs)
-    return {"inputs": inputs, "outputs": outputs}
+def _extract_topmodule_ports(rtl_text: str, module_name: str | None = None) -> dict[str, list[str]]:
+    """Use the same AST declarations as repository navigation, including initializers."""
+    from zerorepo.rtl_impl.rtl_kg.structure import parse_modules
+    modules = parse_modules(rtl_text)
+    module = next((m for m in modules if m['name'] == module_name), None) if module_name else next(iter(modules), None)
+    ports = module['ports'] if module else []
+    return {kind + 's': [name for name, info in ports if info['dir'] == kind]
+            for kind in ('input', 'output')}
 
 
 def _signal_role(sig: str | None, *, module_outputs: Iterable[str] = ()) -> str:
@@ -418,19 +353,9 @@ def _vcd_truthy(value: str | None) -> bool | None:
 
 
 def _condition_blocks_update(exprs: Iterable[str], values: dict[str, str | None]) -> bool:
-    """Best-effort check for simple Verilog if expressions such as rd && !empty."""
-    for expr in exprs:
-        for signal, value in values.items():
-            truth = _vcd_truthy(value)
-            if truth is None:
-                continue
-            negated = re.search(rf"(?<![A-Za-z0-9_])!\s*{re.escape(signal)}\b", expr) is not None
-            positive = re.search(rf"(?<![!A-Za-z0-9_]){re.escape(signal)}\b", expr) is not None
-            if negated and truth:
-                return True
-            if positive and not truth:
-                return True
-    return False
+    """A false complete guard blocks an update; unknown is not evidence."""
+    from .expressions import guards
+    return guards(list(exprs), values) is False
 
 
 def _assignment_to_report(assignment: RtlAssignment) -> dict[str, Any]:
@@ -473,37 +398,28 @@ def build_assignment_trace_step(
         for cond in assignment.condition_signals
     }
 
-    rhs_present = bool(rhs_values)
-    missing_rhs = rhs_present and any(value is None for value in rhs_values.values())
-    rhs_matches_expected = expected is not None and any(
-        _wildcard_match(expected, value) for value in rhs_values.values() if value is not None
-    )
-    rhs_matches_actual = lhs_value is not None and any(
-        _wildcard_match(lhs_value, value) for value in rhs_values.values() if value is not None
-    )
-    lhs_matches_expected = expected is not None and lhs_value is not None and _wildcard_match(expected, lhs_value)
-    condition_blocks = _condition_blocks_update(assignment.condition_exprs, condition_values)
-
-    classification = "missing_vcd_signal" if missing_rhs else "lhs_matches_rhs_continue_upstream"
-    reason = "Assignment reflects an observed RHS value; continue upstream."
-    if condition_blocks:
+    from .expressions import evaluate, guards
+    condition = guards(assignment.condition_exprs, condition_values)
+    computed = evaluate(assignment.rhs_expression, rhs_values,
+                        context_width=len(lhs_value) if lhs_value and set(lhs_value) <= {'0', '1'} else None)
+    classification = "expression_unknown"
+    reason = "Expression or sampling semantics are unresolved; inspect dependencies."
+    if condition is False:
         classification = "condition_blocks_update"
-        reason = "Observed condition values appear to block this assignment update."
-    elif not rhs_present:
+        reason = "The complete observed guard is false; investigate why this branch was not selected."
+    elif condition is None:
+        classification = "guard_unknown"
+        reason = "The guard cannot be evaluated from the available evidence."
+    elif not assignment.rhs_signals and computed is not None:
         classification = "constant_assignment"
-        reason = "The selected assignment is driven only by a Verilog constant expression."
-    elif missing_rhs:
-        reason = "At least one RHS signal was not present in the VCD."
-    elif rhs_matches_expected and not lhs_matches_expected:
-        if assignment.clocking == "comb" or assignment.kind == "continuous":
-            classification = "source_matches_expected_mux_wrong"
-            reason = "A source value matches expected, but the combinational/continuous output does not."
+        reason = "The assignment has a constant expression; consult its specification."
+    elif computed is not None and lhs_value is not None:
+        if _wildcard_match(lhs_value, computed.bits()[-len(lhs_value):]):
+            classification = "lhs_matches_rhs_continue_upstream"
+            reason = "The complete RHS expression agrees with the observed output; investigate upstream dependencies."
         else:
-            classification = "rhs_matches_expected_lhs_stale"
-            reason = "RHS already matches expected, but LHS/output still has the failing value."
-    elif rhs_matches_actual and not lhs_matches_expected:
-        classification = "lhs_matches_rhs_continue_upstream"
-        reason = "LHS matches the current RHS value, so the error likely originates upstream."
+            classification = "assignment_observation_inconsistent"
+            reason = "The computed expression differs from the observation; verify branch, width and sampling alignment."
 
     return {
         "signal": signal,
@@ -517,6 +433,8 @@ def build_assignment_trace_step(
         "condition_values": condition_values,
         "classification": classification,
         "reason": reason,
+        "guard_result": condition,
+        "evaluated_rhs": computed.bits() if computed else None,
     }
 
 
@@ -556,23 +474,12 @@ def build_value_backtrace(
         if len(drivers) > 1:
             driver_blocks = {driver.block_id for driver in drivers}
             if len(driver_blocks) == 1:
-                scored: list[tuple[int, RtlAssignment]] = []
-                for candidate in drivers:
-                    candidate_rhs_values = {
-                        rhs: sample_signal(leaf=rhs, t=fail_time, prefer_dut=True)
-                        for rhs in candidate.rhs_signals
-                    }
-                    score = 0
-                    if expected is not None and any(
-                        _wildcard_match(expected, value) for value in candidate_rhs_values.values() if value is not None
-                    ):
-                        score += 2
-                    if actual is not None and any(
-                        _wildcard_match(actual, value) for value in candidate_rhs_values.values() if value is not None
-                    ):
-                        score += 1
-                    scored.append((score, candidate))
-                drivers = [max(scored, key=lambda item: item[0])[1]]
+                from .expressions import guards
+                active = [candidate for candidate in drivers if guards(candidate.condition_exprs,
+                    {name: sample_signal(leaf=name, t=fail_time, prefer_dut=True) for name in candidate.condition_signals}) is True]
+                if not active:
+                    return [{"signal": signal, "classification": "guard_unknown", "reason": "No uniquely observable active branch."}]
+                drivers = [active[-1]]
             else:
                 return [
                     {
@@ -611,7 +518,7 @@ def build_value_backtrace(
                     next_signal = rhs
                     break
             if next_signal:
-                steps.extend(trace_one(next_signal, expected, rhs_values.get(next_signal), depth + 1, seen | {signal}))
+                steps.extend(trace_one(next_signal, expected if assignment.rhs_expression.strip() == next_signal else None, rhs_values.get(next_signal), depth + 1, seen | {signal}))
         return steps
 
     for fail in fail_outputs:
@@ -745,6 +652,16 @@ def resolve_vcd_signal(
         leaf = name
 
     all_sig_names = _vcd_signal_names(vcd)
+    if name.startswith(("dut.", "ref.")):
+        scope_name = dut_instance if name.startswith("dut.") else ref_instance
+        scope_name = scope_name or name.split(".", 1)[0]
+        relative = name.split(".", 1)[1]
+        suffix = "." + scope_name + "." + relative
+        exact = [s for s in all_sig_names if s.endswith(suffix) or re.sub(r"\[[^\]]+\]$", "", s).endswith(suffix)]
+        if len(exact) == 1:
+            return {"status": "ok", "name": name, "full_path": exact[0]}
+        if len(exact) > 1:
+            return {"status": "ambiguous_signal", "name": name, "candidates": exact}
     candidates: list[dict[str, Any]] = []
     for s in all_sig_names:
         last = s.split(".")[-1]
@@ -759,6 +676,9 @@ def resolve_vcd_signal(
         if not candidates:
             return {"status": "signal_not_found", "name": name, "leaf": leaf, "reason": "dut/ref scope not found"}
 
+    if len(candidates) > 1:
+        return {"status": "ambiguous_signal", "name": name,
+                "candidates": [candidate["full_path"] for candidate in candidates]}
     # Sort by depth; validate each candidate until one works in _vcd_time_values
     candidates.sort(key=lambda c: (c["depth"], c["length"], c["full_path"]))
     for c in candidates:
@@ -1210,6 +1130,20 @@ def _sample_named_signal(
     return _vcd_value_at(tv, t, inclusive=True)
 
 
+def _simulation_observation(sim_log: str) -> tuple[CommandResult, dict[str, Any] | None]:
+    """Normalize reviewer JSON and legacy plain logs without losing failures."""
+    try:
+        observation = json.loads(sim_log)
+    except ValueError:
+        return CommandResult(stdout=sim_log, stderr=''), None
+    native = observation if isinstance(observation, dict) and observation.get('scope') in {
+        'syntax', 'compile', 'functional'} and 'checks_executed' in observation else None
+    if native is not None:
+        return CommandResult(stdout=str(native.get('diagnostic_excerpt') or ''),
+                             stderr=str(native.get('error') or '')), native
+    return CommandResult.model_validate(observation), None
+
+
 def build_first_divergence_report(
     *,
     rtl_path: Path,
@@ -1234,7 +1168,7 @@ def build_first_divergence_report(
         return {"status": "missing_vcd", "error": "wave.vcd not found or vcdvcd unavailable"}
 
     rtl_text = rtl_path.read_text(encoding="utf-8")
-    ports = _extract_topmodule_ports(rtl_text)
+    ports = _extract_topmodule_ports(rtl_text, runtime_top_module)
     module_name = (
         str(runtime_top_module or "").strip()
         or _extract_module_name_from_contract(output_dir)
@@ -1257,7 +1191,7 @@ def build_first_divergence_report(
     real_fail_outputs: list[dict[str, Any]] = []
     if sim_log_json:
         try:
-            sim = CommandResult.model_validate_json(sim_log_json)
+            sim, _native = _simulation_observation(sim_log_json)
             _fail_time, raw_fail_outputs = _extract_fail_signals_and_time(sim.stdout or "")
             real_fail_outputs, ignored_tb_metrics = _filter_root_fail_outputs(
                 raw_fail_outputs,
@@ -1270,7 +1204,9 @@ def build_first_divergence_report(
     if vcd is None:
         vcd = VCDVCD(str(vcd_path), store_tvs=True)  # type: ignore[operator]
     ref_instance = _resolve_ref_instance(vcd)
-    candidate_signals = signals or ports["outputs"]
+    # Authoritative logged failures must not disappear when interface/VCD mapping fails.
+    candidate_signals = list(dict.fromkeys([str(f['sig']) for f in real_fail_outputs if f.get('sig')]
+                                           + list(signals or ports["outputs"])))
     candidate_signals = [
         s for s in candidate_signals
         if s and _signal_role(s, module_outputs=ports["outputs"]) != "tb_metric"
@@ -1286,6 +1222,16 @@ def build_first_divergence_report(
         )
         if pair is not None:
             pairs.append(pair)
+    unmapped = [{**f, 'mapping_issue': 'not_output_port' if f.get('sig') not in ports['outputs'] else 'vcd_pair_missing'}
+                for f in real_fail_outputs
+                if f.get('sig') not in ports['outputs'] or f.get('sig') not in {p['signal'] for p in pairs}]
+    if unmapped:
+        return {'status': 'failure_signal_unmapped', 'runtime_top_module': module_name,
+                'authoritative_fail_time': min(f['time'] for f in real_fail_outputs),
+                'candidate_signals': candidate_signals, 'raw_fail_outputs': raw_fail_outputs,
+                'unmapped_fail_outputs': unmapped, 'dut_instance': dut_instance,
+                'ref_instance': ref_instance, 'sampling_mode': sampling_mode,
+                'error': 'A logged failure has no DUT/reference VCD pair; retaining the failed output as a static investigation root.'}
     if not pairs:
         return {
             "status": "no_pair_found",
@@ -1295,6 +1241,7 @@ def build_first_divergence_report(
             "ref_instance": ref_instance,
             "ignored_tb_metrics": ignored_tb_metrics,
             "raw_fail_outputs": raw_fail_outputs,
+            "unmapped_fail_outputs": [f for f in real_fail_outputs if f.get("sig") not in {p["signal"] for p in pairs}],
         }
 
     blocks = parse_rtl_blocks(rtl_text)
@@ -1581,15 +1528,14 @@ def build_trace_report(
     diag_edges: int = 200,
     planner_module_name: str = "",
     runtime_top_module: str | None = None,
+    rtl_root: Path | None = None,
 ) -> tuple[dict[str, Any], list[RtlBlock]]:
     """Build a structured bug report (waveform + coarse RTL slice)."""
-    observation=json.loads(sim_log_json)
-    native=observation if isinstance(observation,dict) and observation.get('scope') in {'syntax','compile','functional'} and 'checks_executed' in observation else None
-    sim = CommandResult(stdout=str(native.get('diagnostic_excerpt') or ''),stderr=str(native.get('error') or '')) if native is not None else CommandResult.model_validate(observation)
+    sim, native = _simulation_observation(sim_log_json)
     stdout = sim.stdout or ""
 
     rtl_text = rtl_path.read_text(encoding="utf-8")
-    ports = _extract_topmodule_ports(rtl_text)
+    ports = _extract_topmodule_ports(rtl_text, runtime_top_module)
     module_name = (
         str(runtime_top_module or "").strip()
         or _extract_module_name_from_contract(output_dir)
@@ -1638,48 +1584,17 @@ def build_trace_report(
         max_depth=max_depth,
     )
 
-    kg_slice_source = "local"
-    kg_fallback_reason = ""
+    # Local blocks select the observation window only. The candidate graph is
+    # produced below by the shared engine, without materializing DEBUG_READS
+    # into the accepted database while evaluating a candidate.
     suspect_blocks = local_suspect_blocks
-
-    if kg_service is not None:
-        session_id = kg_session_id or kg_debug_session_id(logical_module_name)
+    if kg_service is not None and getattr(kg_service, 'is_enabled', lambda: False)():
         try:
-            materializer = DebugReadsMaterializer(kg_service)
-            materialized = materializer.materialize(
-                module_name=logical_module_name,
-                session_id=session_id,
-                hop_depth=kg_hop_depth,
-                current_rtl_path=rtl_path,
-                current_blocks=blocks,
-            )
-            kg_slice = kg_dynamic_slice(
-                kg_service=kg_service,
-                module_name=logical_module_name,
-                fail_signals=fail_signal_names,
-                session_id=session_id,
-                max_depth=max_depth,
-            )
-            uid_to_local_key = {uid: key for key, uid in materialized.current_uid_by_key.items()}
-            local_by_key = {
-                (block.kind, int(block.start_line), int(block.end_line)): block
-                for block in blocks
-            }
-            kg_selected: list[RtlBlock] = []
-            for uid in kg_slice.block_uids:
-                key = uid_to_local_key.get(uid)
-                block = local_by_key.get(key) if key else None
-                if block is not None and block not in kg_selected:
-                    kg_selected.append(block)
-            if kg_selected:
-                suspect_blocks = kg_selected
-                kg_slice_source = "kg"
-            else:
-                kg_fallback_reason = materialized.fallback_reason or (
-                    "KG slicing returned no editable blocks for the current debug RTL."
-                )
-        except Exception as exc:  # noqa: BLE001
-            kg_fallback_reason = f"{type(exc).__name__}: {exc}"
+            kg_service.query(
+                "MATCH (m:Module) WHERE m.repo_uid=$repo_uid AND m.name IN $modules RETURN m.name AS module",
+                {"repo_uid": kg_service.repo_uid, "modules": [logical_module_name]}, limit=10)
+        except Exception:
+            pass  # Optional metadata; source-index diagnostics describe fallback.
 
     if not suspect_blocks and blocks:
         suspect_blocks = blocks
@@ -1728,7 +1643,7 @@ def build_trace_report(
     )
     sampling_alignment_unresolved = (
         isinstance(first_divergence_report, dict)
-        and first_divergence_report.get("status") == "sampling_alignment_unresolved"
+        and first_divergence_report.get("status") in {"sampling_alignment_unresolved", "failure_signal_unmapped", "no_pair_found"}
     )
     fail_details: list[dict[str, Any]] = []
     active_failures: list[dict[str, Any]] = []
@@ -2029,4 +1944,20 @@ def build_trace_report(
         "timing_hints": timing_hints,
     }
 
+    # The diagnostic candidate set is shared with interactive tracing. Local
+    # slicing above only selects a compact sampling window for legacy reports.
+    from .signal_trace import TraceEngine
+    from zerorepo.rtl_impl.rtl_kg.structure import StructureIndex
+    try:
+        index = StructureIndex.build(rtl_root or rtl_path.parent, module_name)
+        index.bind_service(kg_service)
+        engine = TraceEngine(index, vcd if not sampling_alignment_unresolved else None, dut_instance=dut_instance)
+        traces = [engine.trace(module_name, name, fail_time_star, mode='cone', max_depth=max_depth,
+                  sampling_mode=selected_sampling_mode or 'stable') for name in fail_signal_names[:8]]
+        report['dependency_traces'] = traces
+        report['suspect_blocks'] = list({(b['path'], b['hierarchy_path'], b['rtl_block_id']):
+            {'id': b['rtl_block_id'], **b} for trace in traces for b in trace.get('editable_rtl_blocks', [])}.values())
+        report['structure_revision'] = index.revision
+    except Exception as exc:
+        report['dependency_trace_error'] = f'{type(exc).__name__}: {exc}'
     return report, suspect_blocks

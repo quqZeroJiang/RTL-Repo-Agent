@@ -49,7 +49,7 @@ class DebugHistory:
         self.archive_root = Path(archive_root) if archive_root is not None else self.workdir / "history"
         self.logger = logger
 
-    def select(self, binding, generated_dir):
+    def select(self, binding, generated_dir, *, provider_binding=None):
         if not self.private.exists():
             return None
         reason = "No verifiable debug run binding"
@@ -60,6 +60,10 @@ class DebugHistory:
             status = json.loads((self.private / "debug_status.json").read_text())
             if record["binding"] != binding:
                 raise ValueError("Debug source/contract/verifier binding changed")
+            if provider_binding is not None:
+                provider_path = self.private / "codex_home" / "provider_binding.json"
+                if not provider_path.is_file() or json.loads(provider_path.read_text()) != provider_binding:
+                    raise ValueError("Codex model/provider changed; start a new session with the current accepted RTL")
             if state["run_id"] != descriptor["run_id"] or record["run_id"] != descriptor["run_id"]:
                 raise ValueError("Debug run identity mismatch")
             counters = state.get("counters")

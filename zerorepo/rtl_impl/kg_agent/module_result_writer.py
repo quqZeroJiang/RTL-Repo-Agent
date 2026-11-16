@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import unpack_artifact
 
 import json
 from datetime import datetime, timezone
@@ -131,7 +132,7 @@ class ModuleResultWriter:
             return {"modules": {}, "records": {}}
         try:
             with open(self.status_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
         except Exception:
             return {"modules": {}, "records": {}}
         modules = payload.get("modules", {}) if isinstance(payload, dict) else {}

@@ -85,7 +85,7 @@ def entity_scope(candidate, issues):
             ids.update(o.get("obligation_id") for o in obligations if isinstance(o, dict)
                        and any(a.get("state_id") == state for a in o.get("state_accesses", [])))
             identifiable = True
-        for section in ("module_frame", "module_behavior", "decision_ledger"):
+        for section in ("module_frame", "module_behavior", "decision_ledger", "evidence_binding_requests"):
             if issue.path.startswith(section):
                 sections.add(section)
                 identifiable = True
@@ -288,4 +288,5 @@ class PlanningSession:
             # Surface rejected responses as well as the candidate's domain
             # errors. Otherwise a broken repair protocol looks like a model
             # repeatedly ignoring a valid correction request.
-            return NodeResult("needs_repair", issues=issues + feedback, candidate=candidate)
+            unique_issues = {fingerprint(issue.to_dict()): issue for issue in issues + feedback}
+            return NodeResult("needs_repair", issues=list(unique_issues.values()), candidate=candidate)

@@ -83,7 +83,23 @@ def build_prompt(
     global_defines_context: str = "",
     planning_kg_context: str = "",
     stage_context: str = "",
+    contract_inputs: dict | None = None,
 ) -> str:
+    if contract_inputs is not None:
+        import json
+        from ..utils.prompt_context import shared_input_prompt
+        try:
+            kg_view = json.loads(planning_kg_context)
+        except (ValueError, TypeError):
+            kg_view = planning_kg_context
+        sections = {"MODULE_NAME": module_name, "MODULE_SKELETON": module_skeleton,
+                    "TASK_ID": task_id, "CURRENT_SUBTASK": json.loads(current_subtask),
+                    "SELECTED_SPEC_BLOCKS": json.loads(selected_spec_blocks),
+                    "MODULE_INTERFACE_SPEC_BLOCKS": json.loads(module_interface_spec_blocks or "[]"),
+                    "GLOBAL_DEFINES_CONTEXT": global_defines_context,
+                    "PREVIOUS_MODULE_SNIPPETS": previous_module_snippets,
+                    "PLANNING_KG_CONTEXT": kg_view, **contract_inputs}
+        return shared_input_prompt(SCHEMA_AND_RULES, sections, preserve_order=True)
     return f"""
 {SCHEMA_AND_RULES}
 

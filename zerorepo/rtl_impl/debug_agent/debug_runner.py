@@ -34,6 +34,8 @@ class RtlDebugConfig:
     codex_bin: str = "codex"
     codex_profile: str = "proxy-a"
     codex_model: str = ""
+    codex_use_llm_config: bool = False
+    diagnosis_policy: Literal["free", "kg_guided"] = "free"
     codex_timeout: int = 10800
     codex_multi_agent: bool = False
     memory_snapshot_path: str = ''
@@ -67,9 +69,13 @@ class RtlDebugConfig:
         if backend_value not in {"repo_react", "codex"}:
             raise ValueError("rtl_debug.backend must be `repo_react` or `codex`")
         backend: Literal["repo_react", "codex"] = "codex" if backend_value == "codex" else "repo_react"
+        diagnosis_policy = str(env_or("ZEROREPO_DIAGNOSIS_POLICY", "diagnosis_policy", cls.diagnosis_policy))
+        if diagnosis_policy not in {"free", "kg_guided"}:
+            raise ValueError("rtl_debug.diagnosis_policy must be free or kg_guided")
         return cls(
             enabled=as_bool(env_or("ZEROREPO_RTL_DEBUG", "enabled", cls.enabled)),
             backend=backend,
+            diagnosis_policy=diagnosis_policy,
             oracle_root=str(env_or("ZEROREPO_RTL_DEBUG_ORACLE_ROOT", "oracle_root", cls.oracle_root)),
             max_trials=int(env_or("ZEROREPO_RTL_DEBUG_MAX_TRIALS", "max_trials", cls.max_trials)),
             allow_failure=as_bool(
@@ -83,6 +89,9 @@ class RtlDebugConfig:
                 env_or("ZEROREPO_CODEX_PROFILE", "codex_profile", cls.codex_profile)
             ).strip(),
             codex_model=str(env_or("ZEROREPO_CODEX_MODEL", "codex_model", cls.codex_model)),
+            codex_use_llm_config=as_bool(env_or(
+                "ZEROREPO_CODEX_USE_LLM_CONFIG", "codex_use_llm_config", cls.codex_use_llm_config
+            )),
             codex_timeout=int(env_or("ZEROREPO_CODEX_TIMEOUT", "codex_timeout", cls.codex_timeout)),
             codex_multi_agent=as_bool(
                 env_or(

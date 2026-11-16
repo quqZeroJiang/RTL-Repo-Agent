@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.compact_artifacts import unpack_artifact
 
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout
 
@@ -199,7 +200,7 @@ class Stage4ModulePlanAgent(BaseStageAgent):
             return None
         try:
             with open(export_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+                payload = unpack_artifact(json.load(f))
             return validate_model(ModuleSkeletonExport, payload)
         except Exception as exc:  # noqa: BLE001 - structured context is optional for retrieval.
             self.logger.warning(
