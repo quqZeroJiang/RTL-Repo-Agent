@@ -12,6 +12,7 @@ import yaml
 from .common import ROOT, SCRIPT, digest, protect_config
 from .config import agent_options, binary, claude_base_url, python_binary
 from .verification import write_launcher
+from .repair_budget import MODULE_REPAIR_LIMIT
 
 
 def prompt_for(state: dict) -> str:
@@ -20,6 +21,26 @@ def prompt_for(state: dict) -> str:
     workspace = attempt / "workspace"
     spec = input_dir / "rtl_dataset" / state["task"] / state["spec_name"]
     command = shlex.join([state["python"], str(input_dir / "verify.py"), str(workspace / "rtl")])
+    if state.get("task_level") == "module":
+        wave = shlex.join([state["python"], str(SCRIPT), "wave"])
+        return f"""阅读 `{spec}` 和同目录的 `task_context.json`，从零实现 RealBench 模块 `{state['top_module']}`。直接执行任务，不进入 Plan 模式等待确认。
+
+固定目标模块名、端口、参数和时序语义；只生成目标及必要的私有 helper。验证环境提供的 external_modules 不得重新生成或覆盖。交付使用 Verilog（不使用 SystemVerilog 专属语法），RTL/头文件全部放在 `{workspace / 'rtl'}`。宏头文件和依赖接口在公开输入中，允许复制未修改的宏头文件。
+
+允许读取任务资料仅限 `{input_dir}`、`{workspace}`、本次验证发布的日志/结果/波形；不得读取官方 RTL、oracle/build、其他目录的代码或历史实验，不搜索互联网。原输入和验证入口不得修改，testbench 不放入交付目录。
+
+分析接口、数据与控制流程后编码，然后运行统一验证入口：
+{command}
+根据编译错误、mismatch、首次失败和波形定位根因，最多进行 {MODULE_REPAIR_LIMIT} 轮修复。修复必须符合 spec，禁止针对固定测试输入、周期或随机种子硬编码。
+框架强制限制为首次提交加 {MODULE_REPAIR_LIMIT} 次修订。未修改 RTL 的重复验证复用结果，不占修订次数；达到上限后框架停止 Agent，并对最后获准版本独立复验。不要绕过统一验证入口。
+
+验证打印本轮工件目录。波形工具（时间使用 VCD ticks，先检查 timescale）：
+{wave} --check-dir <本轮工件目录> --mode signals
+{wave} --check-dir <本轮工件目录> --mode probe --signals <完整信号路径...> --time-range <起点> <终点>
+{wave} --check-dir <本轮工件目录> --mode first-divergence
+
+持续将设计、生成文件、修复依据与验证结果写入 `{attempt / 'process.md'}`。最后报告修复轮数及有证据的验证结果。
+"""
     return f"""阅读 `{spec}`，根据 Spec 从零完成这个系统级、多模块 RTL 任务。直接执行任务，不要进入 Plan 模式等待确认。
 
 允许读取的任务资料仅限 `{input_dir}` 和你本次的工作目录 `{workspace}`，以及验证入口提供的本次日志、结果和波形。禁止读取其他目录的代码、历史实验结果、其他 Agent 的输出或官方 Golden RTL；不得搜索互联网或使用已有实现。允许执行提供的验证入口和系统工具链，但不得查阅验证构建目录中的参考实现或由其生成的 C++ 代码。
@@ -75,17 +96,46 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
     if agent == "zerorepo":
         proxy = runtime / "oracle/system_task" / state["task"] / "verify_test"
         if not dry_run:
-            shutil.copytree(inputs / "rtl_dataset" / state["task"] / "verify_test", proxy)
+            shutil.copytree(inputs / "rtl_dataset" / state["task"] / "verify_test", proxy,
+                            dirs_exist_ok=bool(state.get("continued_at")))
             write_launcher(proxy / state["verifier_name"], descriptor, python, SCRIPT, history)
+            if state.get("task_level") == "module":
+                public = inputs / "rtl_dataset" / state["task"]
+                desc = json.loads(descriptor.read_text())
+                shutil.copy2(Path(desc["oracle_snapshot"]) / (state["task"] + "_testbench.sv"), proxy / (state["task"] + "_testbench.sv"))
+                # Existing Stage5/6 header lookup sees only public macro headers.
+                for target in (workspace / "generate/rtl", proxy,
+                               runtime / "oracle/e203_hbirdv2" / state["task"] / "verification"):
+                    target.mkdir(parents=True, exist_ok=True)
+                    for source in public.glob("*.v*"):
+                        shutil.copy2(source, target / source.name)
+                from zerorepo.rtl_impl.module_planner.agents.global_defines import write_global_defines_manifest
+                headers = list(public.glob("*.v*"))
+                included = {name for source in headers for name in __import__('re').findall(r'`include\s+"([^"]+)"', source.read_text())}
+                write_global_defines_manifest(workspace_root=workspace, output_root=workspace, entries=[
+                    {"name": source.name, "module": source.stem, "source": str(source),
+                     "workspace_path": str(workspace / "generate/rtl" / source.name),
+                     "mode": "frozen_module_header", "must_include": source.name not in included}
+                    for source in headers])
         frozen.setdefault("rtl_debug", {}).update({"oracle_root": str(runtime / "oracle"),
             "toolchain_bin": state.get("toolchain_bin", ""), "codex_use_llm_config": True,
             "codex_model": "", "codex_profile": ""})
+        if state.get("task_level") == "module":
+            frozen["rtl_debug"]["max_trials"] = min(
+                MODULE_REPAIR_LIMIT, int(frozen["rtl_debug"].get("max_trials", MODULE_REPAIR_LIMIT)))
         env.update({"ZEROREPO_CODEX_USE_LLM_CONFIG": "true", "ZEROREPO_CODEX_MODEL": "",
                     "ZEROREPO_CODEX_PROFILE": "", "CODEX_HOME": str(runtime / "codex_home")})
         command = [python, str(ROOT / "main.py"), "--config", str(runtime / "config.yaml"),
-                   "--phase", "rtl_planner", "--rtl-spec", str(inputs / "rtl_dataset" / state["task"] / state["spec_name"]),
+                   "--phase", "rtl_planner", "--rtl-spec", state.get("resume_spec_path") or str(inputs / "rtl_dataset" / state["task"] / state["spec_name"]),
                    "--repo", str(workspace), "--checkpoint", str(workspace / "plan/state/kg"),
                    "--rtl-output-dir", str(workspace)]
+        if state.get("resume_from") or state.get("in_place_resume"):
+            command.append("--resume")
+        if state.get("task_level") == "module":
+            command.extend(["--rtl-task-context", str(inputs / "rtl_dataset" / state["task"] / "task_context.json")])
+            env["ZEROREPO_RTL_MODULE_DESCRIPTOR"] = str(descriptor)
+        if state.get("rtl_flow") == "module":
+            command.extend(["--rtl-flow", "module"])
     elif agent == "codex":
         from zerorepo.rtl_impl.codex_debug.provider import API_KEY_ENV, model_catalog, provider_config
         from zerorepo.rtl_impl.codex_debug.runner import CodexDebugRunner
@@ -96,7 +146,7 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
         # An entirely new home has no auth/session/MCP/skills/plugin history.
         home = runtime / "codex_home"
         if not dry_run:
-            home.mkdir(mode=0o700)
+            home.mkdir(mode=0o700, exist_ok=bool(state.get("continued_at")))
         settings.update({"approval_policy": "never", "sandbox_mode": "workspace-write",
                          "project_doc_max_bytes": 0,
                          "features": {"multi_agent": False, "plugins": False, "apps": False}})
@@ -128,13 +178,21 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
                     yield key + "=" + value
         for assignment in flatten(settings):
             command.extend(["-c", assignment])
+        if state.get("in_place_resume") and state.get("resume_phase") != "final_verification":
+            session = state.get("continuation_session_id")
+            if not session:
+                raise ValueError("Codex continuation requires this attempt's persisted session ID")
+            # Parent exec options retain sandbox/workspace settings. Resume's
+            # own parser accepts the explicit thread and follow-up via stdin.
+            command.extend(["resume", session])
+            prompt = "继续被中断的原任务，保留现有代码与验证记录，并沿用剩余修复预算。先确认上次工具操作的完成状态，再从中断处继续。不要重新开始任务。"
         command.append("-")
         stdin = prompt
         ignored = ["temperature", "top_p", "max_tokens", "stop", "stream", "stream_include_usage"]
     elif agent == "claude_code":
         home = runtime / "claude_home"
         if not dry_run:
-            home.mkdir(mode=0o700)
+            home.mkdir(mode=0o700, exist_ok=bool(state.get("continued_at")))
         env.update({"CLAUDE_CONFIG_DIR": str(home), "ANTHROPIC_BASE_URL": claude_base_url(config),
                     "ANTHROPIC_API_KEY": llm.get("api_key") or "", "ANTHROPIC_AUTH_TOKEN": llm.get("api_key") or "",
                     "ANTHROPIC_MODEL": llm["model"], "CLAUDE_CODE_SUBAGENT_MODEL": llm["model"],
@@ -149,6 +207,9 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
                    "--permission-mode", "acceptEdits", "--add-dir", str(attempt),
                    "--allowedTools", "Read", "Edit", "Write", "Bash", "Glob", "Grep"]
         stdin = prompt
+        if state.get("in_place_resume") and state.get("resume_phase") != "final_verification":
+            command.extend(["--resume", state["continuation_session_id"]])
+            stdin = "继续被中断的原任务，沿用现有工作目录、验证记录和剩余预算。"
         ignored = ["temperature", "top_p", "stop", "stream", "stream_include_usage"]
     else:
         values = {"python": python, "model": llm["model"], "base_url": llm.get("base_url") or "",
@@ -156,7 +217,8 @@ def prepare(state: dict, config: dict, *, dry_run: bool = False) -> dict:
                   "input_dir": str(inputs), "spec": str(inputs / "rtl_dataset" / state["task"] / state["spec_name"]),
                   "prompt_file": str(attempt / "prompt.txt"), "process_file": str(attempt / "process.md"),
                   "verify_script": str(inputs / "verify.py")}
-        command = [item.format_map(values) for item in options["command"]]
+        key = "resume_command" if state.get("in_place_resume") and state.get("resume_phase") != "final_verification" else "command"
+        command = [item.format_map(values) for item in options[key]]
         if state.get("agent_binary"):
             command[0] = state["agent_binary"]
         env_values = {**values, "api_key": llm.get("api_key") or ""}

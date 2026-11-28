@@ -426,7 +426,7 @@ FodyWeavers.xsd
 .venv/
 .venv-rtl/
 venv/
-env/
+/env/
 *.egg-info/
 dist/
 *.egg
@@ -469,6 +469,7 @@ rtl_outputs/rtl_spec_/trae-agent-artifacts/
 # Generated RTL outputs (large, not version-controlled)
 rtl_outputs/
 rtl_experiments/
+.legacy_runtimes/
 
 # ZeroRepo runtime workspaces (planner outputs, debug journals, KG state)
 **/.zerorepo/
@@ -483,10 +484,58 @@ Accurate_Records_gpt5.6/
 node_modules/
 .env*
 !.env.example
-coverage/
+/coverage/
 
 .venv-agent/
 .venv-deploy*/
 build/
 *.so
 *.o
+
+# Local credentials, caches and experiment state
+/.aws/
+/.claude/
+/.codex
+/.codex/
+/.pytest_cache/
+/.ruff_cache/
+/rtl_rechecks/
+*.vvp
+*.fst
+*.a
+*.gcda
+*.gcno
+coverage.dat
+compile_commands.json
+
+# Generated reports (keep scripts, documentation, and fixed test inputs)
+/docs/*-audit.json
+/docs/*-validation.json
+/docs/*-calibration.json
+/docs/*-calibration.md
+/docs/*-inventory.csv
+/docs/compact-planning-validation.md
+/docs/context_optimization_benchmark.json
+/docs/context_optimization_benchmark.md
+/docs/context_efficiency_audit.md
+/research/**
+!/research/**/
+!/research/**/*.py
+!/research/**/*.sh
+/rtl_dataset/*/verify_test/CALIBRATION.*
+
+# Vendored RealBench contains inputs only; runtime output stays local
+/RealBench/**/obj_dir/
+/RealBench/**/logs/
+/RealBench/**/build/
+/RealBench/**/*expriment*/
+/RealBench/samples/
+/RealBench/problems/
+/RealBench/system_verification/
+/RealBench/**/hidden_seed_test/
+/RealBench/**/stimulus_hidden_test/
+/RealBench/**/spec_grounded/
+/RealBench/**/formal_result/
+
+# Private local YAML overrides
+/configs/*.local.yaml

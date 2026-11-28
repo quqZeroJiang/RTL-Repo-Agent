@@ -1,5 +1,3 @@
-// Adapted from Src/i2c/bench/verilog/tst_bench_top.v
-// Original SHA-256: 771a278732d864972e6837212261a67d4e964ba417817f194d0d1da35af6b8b7
 /////////////////////////////////////////////////////////////////////
 ////                                                             ////
 ////  WISHBONE rev.B2 compliant I2C Master controller Testbench  ////
@@ -68,10 +66,10 @@
 //               Added headers.
 //
 
-`timescale 1ns/1ps
+`include "originals/timescale.v"
 
 module tb;
-    __chipverilog_tb_time test_time();
+  __chipverilog_tb_time test_time();
 
 	//
 	// wires && regs
@@ -90,10 +88,7 @@ module tb;
 
 	reg [7:0] q, qq;
 
-	wire scl, slave_sda_low, stretch_low;
-	reg stretch_enable=0;
-	assign stretch_low=stretch_enable;
-	wire unused_scl, scl0_o, scl0_oen, scl1_o, scl1_oen;
+	wire scl, scl0_o, scl0_oen, scl1_o, scl1_oen;
 	wire sda, sda0_o, sda0_oen, sda1_o, sda1_oen;
 
 	parameter PRER_LO = 3'b000;
@@ -153,7 +148,7 @@ module tb;
 		.wb_stb_i(stb0),
 		.wb_cyc_i(cyc),
 		.wb_ack_o(ack0),
-		.wb_inta_o(),
+		.wb_inta_o(inta),
 
 		// i2c signals
 		.scl_pad_i(scl),
@@ -176,7 +171,7 @@ module tb;
 		.wb_stb_i(stb1),
 		.wb_cyc_i(cyc),
 		.wb_ack_o(ack1),
-		.wb_inta_o(),
+		.wb_inta_o(inta),
 
 		// i2c signals
 		.scl_pad_i(scl),
@@ -191,12 +186,17 @@ module tb;
 	// hookup i2c slave model
 	i2c_slave_model #(SADR) i2c_slave (
 		.scl(scl),
-		.sda(sda), .sda_low(slave_sda_low)
+		.sda(sda)
 	);
 
-        // Adapter for original open-drain wiring; both controllers are DUTs.
-        assign scl=!(stretch_low | (!scl0_oen & !scl0_o) | (!scl1_oen & !scl1_o));
-        assign sda=!(slave_sda_low | (!sda0_oen & !sda0_o) | (!sda1_oen & !sda1_o));
+        // create i2c lines
+	delay m0_scl (scl0_oen ? 1'bz : scl0_o, scl),
+	      m1_scl (scl1_oen ? 1'bz : scl1_o, scl),
+	      m0_sda (sda0_oen ? 1'bz : sda0_o, sda),
+	      m1_sda (sda1_oen ? 1'bz : sda1_o, sda);
+
+	pullup p1(scl); // pullup scl line
+	pullup p2(sda); // pullup sda line
 
 	initial
 	  begin
@@ -206,7 +206,8 @@ module tb;
 	         $display("INFO: Signal dump enabled ...\n\n");
 	      `endif
 
-//
+//	      force i2c_slave.debug = 1'b1; // enable i2c_slave debug information
+	      force i2c_slave.debug = 1'b0; // disable i2c_slave debug information
 
 	      $display("\nstatus: %t Testbench started\n\n", $time);
 
@@ -277,9 +278,9 @@ module tb;
 	      $display("status: %t write data a5", $time);
 
 while (scl) #1;
-stretch_enable=1'b1;
+force scl= 1'b0;
 #100000;
-stretch_enable=1'b0;
+release scl;
 
 	      // check tip bit
 	      u0.wb_read(1, SR, q);
@@ -353,7 +354,7 @@ stretch_enable=1'b0;
 
 	      // check data just received
 	      u0.wb_read(1, RXR, qq);
-	      check_value("original_readback", "wb_dat_o", qq, 8'ha5, 255);
+	      record_check("original_readback","wb_dat_o",qq,8'ha5,255,0,(qq === 8'ha5));
 
 	      // read data from slave
 	      u0.wb_write(1, CR,      8'h20); // set command (read, ack_read)
@@ -367,7 +368,7 @@ stretch_enable=1'b0;
 
 	      // check data just received
 	      u0.wb_read(1, RXR, qq);
-	      check_value("original_readback", "wb_dat_o", qq, 8'h5a, 255);
+	      record_check("original_readback","wb_dat_o",qq,8'h5a,255,0,(qq === 8'h5a));
 
 	      // read data from slave
 	      u0.wb_write(1, CR,      8'h20); // set command (read, ack_read)
@@ -425,7 +426,7 @@ stretch_enable=1'b0;
 
 	      // slave should have send NACK
 	      $display("status: %t Check for nack", $time);
-	      check_value("original_invalid_address_nack", "wb_dat_o", q[7], 1, 1);
+	      record_check("original_invalid_address_nack","wb_dat_o",q[7],1,1,0,(q[7] === 1'b1));
 
 	      // read data from slave
 	      u0.wb_write(1, CR,      8'h40); // set command (stop)
@@ -443,42 +444,43 @@ stretch_enable=1'b0;
 	  end
 
 
-// Adapter: external-port observations only; no DUT internal paths.
-logic [63:0] observed_value_dut=0, observed_value_ref=0;
-logic check_valid=0;
-integer checks_done=0, failures=0;
-task automatic check_value(input string id, input string signal_name,
-    input logic [63:0] actual, expected, input logic [63:0] mask,
-    input integer tolerance=0);
-    longint unsigned difference;
-    checks_done++;
-    observed_value_dut=actual & mask; observed_value_ref=expected & mask;
-    difference=(observed_value_dut>observed_value_ref) ?
-        observed_value_dut-observed_value_ref : observed_value_ref-observed_value_dut;
-    check_valid=1;
-    #0.001;
-    if ((^actual === 1'bx) || difference>tolerance) begin
-        failures++;
-        $display("I2C_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"%016h\",\"tolerance\":%0d}",
-            checks_done,id,signal_name,test_time.ticks(),observed_value_dut,observed_value_ref,mask,tolerance);
+// Diagnostic instrumentation: no delays in either comparison task.
+reg [63:0] observed_value_dut=0, observed_value_ref=0;
+integer checks_done=0, failures=0, timing_checks_done=0, timing_failures=0;
+task automatic record_check(input string id, input string signal_name,
+    input [63:0] actual, expected_value, mask, input integer tolerance,
+    input passed);
+begin
+    checks_done=checks_done+1;
+    observed_value_dut=actual & mask; observed_value_ref=expected_value & mask;
+    $display("I2C_OBSERVATION {\"check_index\":%0d,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\"}", checks_done,id,signal_name,test_time.ticks(),actual,expected_value);
+    if (passed !== 1'b1 || (^actual === 1'bx)) begin
+        failures=failures+1;
+        $display("I2C_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"%016h\",\"tolerance\":%0d}",checks_done,id,signal_name,test_time.ticks(),actual,expected_value,mask,tolerance);
     end
     $display("I2C_CHECK_DONE %0d",checks_done);
-     #0.001; check_valid=0; #0.001;
+end
+endtask
+task automatic record_timing(input string id, input [63:0] elapsed_ps, minimum_ps);
+begin
+    timing_checks_done=timing_checks_done+1;
+    observed_value_dut=elapsed_ps; observed_value_ref=minimum_ps;
+    $display("I2C_TIMING_OBSERVATION {\"check_id\":\"%s\",\"time_tick\":%0d,\"elapsed_ps\":%0d,\"minimum_ps\":%0d}",id,test_time.ticks(),elapsed_ps,minimum_ps);
+    if (elapsed_ps < minimum_ps) begin
+        failures=failures+1; timing_failures=timing_failures+1;
+        $display("I2C_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"serial_timing\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"ffffffffffffffff\",\"tolerance\":0,\"comparison\":\"minimum_interval_ps\"}",checks_done,id,test_time.ticks(),elapsed_ps,minimum_ps);
+    end
+end
 endtask
 task automatic finish_run;
-    $display("I2C_SUMMARY {\"checks\":%0d,\"failures\":%0d}",checks_done,failures);
+begin
+    $display("I2C_SUMMARY {\"checks\":%0d,\"failures\":%0d,\"timing_checks\":%0d,\"timing_failures\":%0d}",checks_done,failures,timing_checks_done,timing_failures);
     if(checks_done==5 && failures==0) $display("I2C_TEST_PASS");
     $finish;
+end
 endtask
-initial begin
-    $timeformat(-12,0,"",1);
-    $dumpfile("wave.vcd"); $dumpvars(0,tb);
-end
-initial begin
-    #2000000;
-    $display("I2C_INPUT_ERROR watchdog"); $finish;
-end
-
+initial begin $dumpfile("wave.vcd"); $dumpvars(0,tb); end
+initial begin #20000000; $display("I2C_INPUT_ERROR watchdog"); $finish; end
 endmodule
 
 module delay (in, out);
@@ -494,8 +496,12 @@ endmodule
 
 
 
-// Adapted from Src/i2c/bench/verilog/wb_master_model.v
-// Original SHA-256: 7d4531f80b97964673dce5538c0c4c052ab963aad17922a18ed508cd90dd142c
+module __chipverilog_tb_time;
+    timeunit 1ps;
+    timeprecision 1ps;
+    function automatic time ticks(); ticks=$time; endfunction
+endmodule
+
 ///////////////////////////////////////////////////////////////////////
 ////                                                               ////
 ////  WISHBONE rev.B2 Wishbone Master model                        ////
@@ -545,7 +551,7 @@ endmodule
 //
 // Change History:
 //
-`timescale 1ns/1ps
+`include "originals/timescale.v"
 
 module wb_master_model(clk, rst, adr, din, dout, cyc, stb, we, sel, ack, err, rty);
 
@@ -690,7 +696,7 @@ task wb_cmp;
 	begin
 		wb_read (delay, a, q);
 
-		tb.check_value("original_register_read", "wb_dat_o", q, d_exp, 255);
+		tb.record_check("original_register_read","wb_dat_o",q,d_exp,255,0,(d_exp === q));
 	end
 endtask
 
@@ -698,8 +704,6 @@ endmodule
 
 
 
-// Adapted from Src/i2c/bench/verilog/i2c_slave_model.v
-// Original SHA-256: ecb7ec50a2c0877aaf80ea48f7f5d0b9aee7ddcf5d54d21709e231556be1ba46
 /////////////////////////////////////////////////////////////////////
 ////                                                             ////
 ////  WISHBONE rev.B2 compliant synthesizable I2C Slave model    ////
@@ -768,9 +772,9 @@ endmodule
 //               Added headers.
 //
 
-`timescale 1ns/1ps
+`include "originals/timescale.v"
 
-module i2c_slave_model (scl, sda, sda_low);
+module i2c_slave_model (scl, sda);
 
 	//
 	// parameters
@@ -781,15 +785,14 @@ module i2c_slave_model (scl, sda, sda_low);
 	// input && outpus
 	//
 	input scl;
-	input sda;
-	output sda_low;
+	inout sda;
 
 	//
 	// Variable declaration
 	//
-	wire debug = 1'b0;
+	wire debug = 1'b1;
 
-	reg [7:0] mem [15:0]; // initiate memory
+	reg [7:0] mem [3:0]; // initiate memory
 	reg [7:0] mem_adr;   // memory address
 	reg [7:0] mem_do;    // memory data output
 
@@ -1020,7 +1023,7 @@ module i2c_slave_model (scl, sda, sda_low);
 	    mem_do <= #1 {mem_do[6:0], 1'b1}; // insert 1'b1 for host ack generation
 
 	// generate tri-states
-	assign sda_low = !sda_o;
+	assign sda = sda_o ? 1'bz : 1'b0;
 
 
 	//
@@ -1055,15 +1058,37 @@ module i2c_slave_model (scl, sda, sda_low);
 	  $setup(posedge tst_sta, posedge tst_sto, normal_tbuf); // stop to start time
 	endspecify
 
+
+// Equivalent observers for the six ORIGINAL specify timing checks.
+time mon_scl_rise, mon_scl_fall, mon_start;
+time mon_now;
+reg mon_have_rise=0, mon_have_fall=0, mon_have_start=0;
+reg mon_have_sta_pulse=0;
+time mon_sta_pulse;
+always @(posedge scl) begin
+    mon_now=tb.test_time.ticks();
+    if(mon_have_fall) tb.record_timing("official_scl_low",mon_now-mon_scl_fall,4700000);
+    mon_scl_rise=mon_now; mon_have_rise=1;
+end
+always @(negedge scl) begin
+    mon_now=tb.test_time.ticks();
+    if(mon_have_rise) tb.record_timing("official_scl_high",mon_now-mon_scl_rise,4000000);
+    if(mon_have_start) tb.record_timing("official_start_hold",mon_now-mon_start,4000000);
+    mon_scl_fall=mon_now; mon_have_fall=1;
+end
+always @(negedge sda) if(scl===1'b1) begin
+    mon_now=tb.test_time.ticks();
+    if(mon_have_rise) tb.record_timing("official_start_setup",mon_now-mon_scl_rise,4700000);
+    mon_start=mon_now; mon_have_start=1;
+end
+always @(posedge sda) if(scl===1'b1) begin
+    mon_now=tb.test_time.ticks();
+    if(mon_have_rise) tb.record_timing("official_stop_setup",mon_now-mon_scl_rise,4000000);
+end
+always @(posedge tst_sta) begin mon_sta_pulse=tb.test_time.ticks(); mon_have_sta_pulse=1; end
+always @(posedge tst_sto) if(mon_have_sta_pulse)
+    tb.record_timing("official_tbuf_sta_to_sto",tb.test_time.ticks()-mon_sta_pulse,4700000);
+
 endmodule
 
 
-
-// Adapter-only clock: return raw VCD ticks without real-to-integer rounding.
-module __chipverilog_tb_time;
-    timeunit 1ps;
-    timeprecision 1ps;
-    function automatic time ticks();
-        return $time;
-    endfunction
-endmodule

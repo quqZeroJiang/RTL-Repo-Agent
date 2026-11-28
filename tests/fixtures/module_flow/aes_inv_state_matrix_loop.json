@@ -1,0 +1,36 @@
+{
+  "origin": "Saved generated candidate; not a reference implementation",
+  "skeleton": {
+    "declarations": "localparam [3:0] IDLE = 4'd0, KEY_LOAD = 4'd1, KEY_EXPANSION = 4'd2, KEY_STORED = 4'd3, INITIAL_ROUND = 4'd4, STANDARD_ROUND = 4'd5, FINAL_ROUND = 4'd6, DONE_STATE = 4'd7;\nreg done;\nreg [127:0] text_out;\nreg [3:0] state;\nreg go;\nreg ld_r;\nreg [127:0] text_in_r;\nreg [7:0] sa [0:3][0:3];\nreg [127:0] kb [10:0];\nreg [3:0] dcnt, kcnt;\nwire [31:0] wo_0, wo_1, wo_2, wo_3;\nreg [31:0] w3, w2, w1, w0;\nreg [7:0] shifted [0:3][0:3];\nwire [7:0] subbed [0:3][0:3];\nreg [7:0] ark [0:3][0:3];\nreg [7:0] mixed [0:3][0:3];\nreg [7:0] load_ark [0:3][0:3];\nreg [7:0] sa_next [0:3][0:3];\n",
+    "blocks": [
+      {
+        "id": "state_matrix_reg",
+        "kind": "sequential",
+        "goal": "Register the state matrix with the selected next value and clear it on reset.",
+        "reads": [
+          "sa_next",
+          "state",
+          "rst"
+        ],
+        "writes": [
+          "sa"
+        ],
+        "depends_on": [
+          "control_state_reg"
+        ],
+        "requirement_refs": [
+          "R3",
+          "R6",
+          "R7",
+          "R16",
+          "R17"
+        ],
+        "clock_events": [
+          "posedge clk"
+        ]
+      }
+    ],
+    "header": "module aes_inv_cipher_top(clk, rst, kld, ld, done, key, text_in, text_out );\ninput\t\tclk, rst;\ninput\t\tkld, ld;\noutput\t\tdone;\ninput\t[127:0]\tkey;\ninput\t[127:0]\ttext_in;\noutput\t[127:0]\ttext_out;"
+  },
+  "candidate": "always @(posedge clk) begin\n    integer i, j;\n    if (rst) begin\n        for (i = 0; i < 4; i = i + 1) begin\n            for (j = 0; j < 4; j = j + 1) begin\n                sa[i][j] <= 8'h00;\n            end\n        end\n    end else if ((state == INITIAL_ROUND) || (state == STANDARD_ROUND) || (state == FINAL_ROUND)) begin\n        for (i = 0; i < 4; i = i + 1) begin\n            for (j = 0; j < 4; j = j + 1) begin\n                sa[i][j] <= sa_next[i][j];\n            end\n        end\n    end\nend"
+}

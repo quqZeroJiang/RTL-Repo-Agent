@@ -1,0 +1,674 @@
+--- official-resources
++++ fpu_testbench.sv
+@@ -34,7 +34,8 @@
+ 
+ `timescale 1ps / 1ps
+ 
+-module fpu_tb;
++module tb;
++  __chipverilog_tb_time test_time();
+ 
+ reg clk;
+ reg rst;
+@@ -54,7 +55,7 @@
+ reg [6:0] count;
+ 
+ 
+-	fpu UUT (
++	fpu dut (
+ 		.clk(clk),
+ 		.rst(rst),
+ 		.enable(enable),
+@@ -89,10 +90,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.249999999722977e-015
+-if (out==64'h3CF323EA98D06FB6)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h3CF323EA98D06FB6,64'hffffffffffffffff,0,(out==64'h3CF323EA98D06FB6));
+ //inputA:3.0000000000e-290
+ //inputB:3.0000000000e-021
+ enable = 1'b1;
+@@ -104,10 +102,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:9.000000000000022e-311
+-if (out==64'h000010914A4C025A)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h000010914A4C025A,64'hffffffffffffffff,0,(out==64'h000010914A4C025A));
+ //inputA:4.6500000000e+002
+ //inputB:6.5000000000e+001
+ enable = 1'b1;
+@@ -119,10 +114,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.000000000000000e+002
+-if (out==64'h4079000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h4079000000000000,64'hffffffffffffffff,0,(out==64'h4079000000000000));
+ //inputA:2.2700000000e-001
+ //inputB:3.4000000000e+001
+ enable = 1'b1;
+@@ -134,10 +126,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:3.422700000000000e+001
+-if (out==64'h40411D0E56041894)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h40411D0E56041894,64'hffffffffffffffff,0,(out==64'h40411D0E56041894));
+ //inputA:2.2300000000e+002
+ //inputB:5.6000000000e+001
+ enable = 1'b1;
+@@ -149,10 +138,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:3.982142857142857e+000
+-if (out==64'h400FDB6DB6DB6DB7)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h400FDB6DB6DB6DB7,64'hffffffffffffffff,0,(out==64'h400FDB6DB6DB6DB7));
+ //inputA:-9.5000000000e+001
+ //inputB:2.0000000000e+002
+ enable = 1'b1;
+@@ -164,10 +150,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-1.900000000000000e+004
+-if (out==64'hC0D28E0000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC0D28E0000000000,64'hffffffffffffffff,0,(out==64'hC0D28E0000000000));
+ //inputA:-4.5000000000e+001
+ //inputB:-3.2000000000e+001
+ enable = 1'b1;
+@@ -179,10 +162,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-1.300000000000000e+001
+-if (out==64'hC02A000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC02A000000000000,64'hffffffffffffffff,0,(out==64'hC02A000000000000));
+ //inputA:-9.0300000000e+002
+ //inputB:2.1000000000e+001
+ enable = 1'b1;
+@@ -194,10 +174,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-8.820000000000000e+002
+-if (out==64'hC08B900000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC08B900000000000,64'hffffffffffffffff,0,(out==64'hC08B900000000000));
+ //inputA:4.5500000000e+002
+ //inputB:-4.5900000000e+002
+ enable = 1'b1;
+@@ -209,10 +186,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-9.912854030501089e-001
+-if (out==64'hBFEFB89C2A6346D5)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hBFEFB89C2A6346D5,64'hffffffffffffffff,0,(out==64'hBFEFB89C2A6346D5));
+ //inputA:2.3577000000e+002
+ //inputB:2.0000000000e-002
+ enable = 1'b1;
+@@ -224,10 +198,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.715400000000001e+000
+-if (out==64'h4012DC91D14E3BCE)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h4012DC91D14E3BCE,64'hffffffffffffffff,0,(out==64'h4012DC91D14E3BCE));
+ //inputA:4.0195000000e+002
+ //inputB:-3.3600000000e+001
+ enable = 1'b1;
+@@ -239,10 +210,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.355500000000000e+002
+-if (out==64'h407B38CCCCCCCCCC)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h407B38CCCCCCCCCC,64'hffffffffffffffff,0,(out==64'h407B38CCCCCCCCCC));
+ //inputA:-1.0000000000e-309
+ //inputB:1.1000000000e-309
+ enable = 1'b1;
+@@ -254,10 +222,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:9.999999999999969e-311
+-if (out==64'h000012688B70E62B)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h000012688B70E62B,64'hffffffffffffffff,0,(out==64'h000012688B70E62B));
+ //inputA:4.0000000000e-200
+ //inputB:2.0000000000e+002
+ enable = 1'b1;
+@@ -269,10 +234,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:2.000000000000000e-202
+-if (out==64'h160F5A549627A36C)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h160F5A549627A36C,64'hffffffffffffffff,0,(out==64'h160F5A549627A36C));
+ //inputA:4.0000000000e+020
+ //inputB:2.0000000000e+002
+ enable = 1'b1;
+@@ -284,10 +246,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:2.000000000000000e+018
+-if (out==64'h43BBC16D674EC800)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h43BBC16D674EC800,64'hffffffffffffffff,0,(out==64'h43BBC16D674EC800));
+ //inputA:5.0000000000e+000
+ //inputB:2.5000000000e+000
+ enable = 1'b1;
+@@ -299,10 +258,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:2.000000000000000e+000
+-if (out==64'h4000000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h4000000000000000,64'hffffffffffffffff,0,(out==64'h4000000000000000));
+ //inputA:1.0000000000e-312
+ //inputB:1.0000000000e+000
+ enable = 1'b1;
+@@ -314,10 +270,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:9.999999999984653e-313
+-if (out==64'h0000002F201D49FB)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h0000002F201D49FB,64'hffffffffffffffff,0,(out==64'h0000002F201D49FB));
+ //inputA:4.8999000000e+004
+ //inputB:2.3600000000e+001
+ enable = 1'b1;
+@@ -329,10 +282,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.897540000000000e+004
+-if (out==64'h40E7E9ECCCCCCCCD)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h40E7E9ECCCCCCCCD,64'hffffffffffffffff,0,(out==64'h40E7E9ECCCCCCCCD));
+ //inputA:4.0000000000e-200
+ //inputB:3.0000000000e+111
+ enable = 1'b1;
+@@ -344,10 +294,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:1.333333333333758e-311
+-if (out==64'h0000027456DBDA6D)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h0000027456DBDA6D,64'hffffffffffffffff,0,(out==64'h0000027456DBDA6D));
+ //inputA:7.0000000000e-310
+ //inputB:8.0000000000e-100
+ enable = 1'b1;
+@@ -359,10 +306,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:8.749999999999972e-211
+-if (out==64'h14526914EEBBD470)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h14526914EEBBD470,64'hffffffffffffffff,0,(out==64'h14526914EEBBD470));
+ //inputA:1.4000000000e-311
+ //inputB:2.5000000000e-310
+ enable = 1'b1;
+@@ -374,10 +318,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:5.599999999999383e-002
+-if (out==64'h3FACAC083126E600)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h3FACAC083126E600,64'hffffffffffffffff,0,(out==64'h3FACAC083126E600));
+ //inputA:-4.0600000000e+001
+ //inputB:-3.5700000000e+001
+ enable = 1'b1;
+@@ -389,10 +330,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-7.630000000000001e+001
+-if (out==64'hC053133333333334)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC053133333333334,64'hffffffffffffffff,0,(out==64'hC053133333333334));
+ //inputA:3.4500000000e+002
+ //inputB:-3.4400000000e+002
+ enable = 1'b1;
+@@ -404,10 +342,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:1.000000000000000e+000
+-if (out==64'h3FF0000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h3FF0000000000000,64'hffffffffffffffff,0,(out==64'h3FF0000000000000));
+ //inputA:2.3770000000e+001
+ //inputB:-4.5000000000e+001
+ enable = 1'b1;
+@@ -419,10 +354,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:6.877000000000000e+001
+-if (out==64'h40513147AE147AE1)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h40513147AE147AE1,64'hffffffffffffffff,0,(out==64'h40513147AE147AE1));
+ //inputA:-4.7700000000e+002
+ //inputB:4.8960000000e+002
+ enable = 1'b1;
+@@ -434,10 +366,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-2.335392000000000e+005
+-if (out==64'hC10C82199999999A)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC10C82199999999A,64'hffffffffffffffff,0,(out==64'hC10C82199999999A));
+ //inputA:2.0000000000e-311
+ //inputB:0.0000000000e+000
+ enable = 1'b1;
+@@ -449,10 +378,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:1.999999999999895e-311
+-if (out==64'h000003AE8249C7A2)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h000003AE8249C7A2,64'hffffffffffffffff,0,(out==64'h000003AE8249C7A2));
+ //inputA:0.0000000000e+000
+ //inputB:9.0000000000e+050
+ enable = 1'b1;
+@@ -464,10 +390,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:0.000000000000000e+000
+-if (out==64'h0000000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h0000000000000000,64'hffffffffffffffff,0,(out==64'h0000000000000000));
+ //inputA:5.4000000000e+001
+ //inputB:0.0000000000e+000
+ enable = 1'b1;
+@@ -479,10 +402,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:5.400000000000000e+001
+-if (out==64'h404B000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h404B000000000000,64'hffffffffffffffff,0,(out==64'h404B000000000000));
+ //inputA:-6.7000000000e+001
+ //inputB:0.0000000000e+000
+ enable = 1'b1;
+@@ -494,10 +414,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-1.#INF00000000000e+000
+-if (out==64'hFFEFFFFFFFFFFFFF)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hFFEFFFFFFFFFFFFF,64'hffffffffffffffff,0,(out==64'hFFEFFFFFFFFFFFFF));
+ //inputA:-4.5600000000e+001
+ //inputB:-6.9000000000e+001
+ enable = 1'b1;
+@@ -509,10 +426,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:6.608695652173914e-001
+-if (out==64'h3FE525D7EE30F953)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h3FE525D7EE30F953,64'hffffffffffffffff,0,(out==64'h3FE525D7EE30F953));
+ //inputA:-5.9900000000e+002
+ //inputB:2.7000000000e-002
+ enable = 1'b1;
+@@ -524,10 +438,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-2.218518518518519e+004
+-if (out==64'hC0D5AA4BDA12F685)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC0D5AA4BDA12F685,64'hffffffffffffffff,0,(out==64'hC0D5AA4BDA12F685));
+ //inputA:2.1000000000e-308
+ //inputB:2.0000000000e-308
+ enable = 1'b1;
+@@ -539,10 +450,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.100000000000000e-308
+-if (out==64'h001D7B6F52D0A0F7)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h001D7B6F52D0A0F7,64'hffffffffffffffff,0,(out==64'h001D7B6F52D0A0F7));
+ //inputA:5.0000000000e-308
+ //inputB:2.0000000000e-312
+ enable = 1'b1;
+@@ -554,10 +462,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:5.000199999999999e-308
+-if (out==64'h0021FA474C5E1008)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h0021FA474C5E1008,64'hffffffffffffffff,0,(out==64'h0021FA474C5E1008));
+ //inputA:3.9800000000e+000
+ //inputB:3.7700000000e+000
+ enable = 1'b1;
+@@ -569,10 +474,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:7.750000000000000e+000
+-if (out==64'h401F000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h401F000000000000,64'hffffffffffffffff,0,(out==64'h401F000000000000));
+ //inputA:4.4000000000e+001
+ //inputB:7.9000000000e-002
+ enable = 1'b1;
+@@ -584,10 +486,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.407900000000000e+001
+-if (out==64'h40460A1CAC083127)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h40460A1CAC083127,64'hffffffffffffffff,0,(out==64'h40460A1CAC083127));
+ //inputA:5.0000000000e-311
+ //inputB:9.0000000000e+009
+ enable = 1'b1;
+@@ -599,10 +498,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.499999999999764e-301
+-if (out==64'h01934982FC467380)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h01934982FC467380,64'hffffffffffffffff,0,(out==64'h01934982FC467380));
+ //inputA:-4.0000000000e-305
+ //inputB:2.0000000000e-008
+ enable = 1'b1;
+@@ -614,10 +510,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-8.000000000007485e-313
+-if (out==64'h80000025B34AA196)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h80000025B34AA196,64'hffffffffffffffff,0,(out==64'h80000025B34AA196));
+ //inputA:3.0000000000e-308
+ //inputB:1.0000000000e-012
+ enable = 1'b1;
+@@ -629,10 +522,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:2.999966601548049e-320
+-if (out==64'h00000000000017B8)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h00000000000017B8,64'hffffffffffffffff,0,(out==64'h00000000000017B8));
+ //inputA:5.6999990000e+006
+ //inputB:5.6999989900e+006
+ enable = 1'b1;
+@@ -644,10 +534,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:9.999999776482582e-003
+-if (out==64'h3F847AE140000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h3F847AE140000000,64'hffffffffffffffff,0,(out==64'h3F847AE140000000));
+ //inputA:-4.0000000000e+000
+ //inputB:9.0000000000e+000
+ enable = 1'b1;
+@@ -659,10 +546,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-1.300000000000000e+001
+-if (out==64'hC02A000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'hC02A000000000000,64'hffffffffffffffff,0,(out==64'hC02A000000000000));
+ //inputA:3.9700000000e+001
+ //inputB:2.5700000000e-002
+ enable = 1'b1;
+@@ -674,10 +558,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:3.967430000000001e+001
+-if (out==64'h4043D64F765FD8AF)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h4043D64F765FD8AF,64'hffffffffffffffff,0,(out==64'h4043D64F765FD8AF));
+ //inputA:2.3000000000e+000
+ //inputB:7.0000000000e-002
+ enable = 1'b1;
+@@ -689,10 +570,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:2.230000000000000e+000
+-if (out==64'h4001D70A3D70A3D7)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h4001D70A3D70A3D7,64'hffffffffffffffff,0,(out==64'h4001D70A3D70A3D7));
+ //inputA:1.9999999673e-316
+ //inputB:1.9999999673e-317
+ enable = 1'b1;
+@@ -704,10 +582,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:1.799999970587486e-316
+-if (out==64'h00000000022BEA15)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h00000000022BEA15,64'hffffffffffffffff,0,(out==64'h00000000022BEA15));
+ //inputA:1.9999999970e-315
+ //inputB:-1.9999999673e-316
+ enable = 1'b1;
+@@ -719,10 +594,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:2.199999993695311e-315
+-if (out==64'h000000001A8A825C)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h000000001A8A825C,64'hffffffffffffffff,0,(out==64'h000000001A8A825C));
+ //inputA:4.0000000000e+000
+ //inputB:1.0000000000e-025
+ enable = 1'b1;
+@@ -734,10 +606,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.000000000000000e+000
+-if (out==64'h4010000000000000)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h4010000000000000,64'hffffffffffffffff,0,(out==64'h4010000000000000));
+ //inputA:3.0000000000e-310
+ //inputB:4.0000000000e-304
+ enable = 1'b1;
+@@ -749,10 +618,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.000003000000000e-304
+-if (out==64'h00F18E3C781DCAB4)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h00F18E3C781DCAB4,64'hffffffffffffffff,0,(out==64'h00F18E3C781DCAB4));
+ //inputA:3.5000000000e-313
+ //inputB:7.0000000000e+004
+ enable = 1'b1;
+@@ -764,10 +630,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:4.999998683134458e-318
+-if (out==64'h00000000000F712B)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h00000000000F712B,64'hffffffffffffffff,0,(out==64'h00000000000F712B));
+ //inputA:-5.1000000000e-306
+ //inputB:2.0480000000e+003
+ enable = 1'b1;
+@@ -779,10 +642,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-2.490234375000003e-309
+-if (out==64'h8001CA69686873BB)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h8001CA69686873BB,64'hffffffffffffffff,0,(out==64'h8001CA69686873BB));
+ //inputA:-1.5000000000e-305
+ //inputB:1.0240000000e+003
+ enable = 1'b1;
+@@ -794,10 +654,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:-1.464843750000000e-308
+-if (out==64'h800A888A29EDF40C)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h800A888A29EDF40C,64'hffffffffffffffff,0,(out==64'h800A888A29EDF40C));
+ //inputA:-3.4000000000e+056
+ //inputB:-4.0000000000e+199
+ enable = 1'b1;
+@@ -809,10 +666,7 @@
+ enable = 1'b0;
+ #800000;
+ //Output:8.500000000000000e-144
+-if (out==64'h223A88ECC2AC8317)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h223A88ECC2AC8317,64'hffffffffffffffff,0,(out==64'h223A88ECC2AC8317));
+ //inputA:1.3559000000e-001
+ //inputB:2.3111240000e+003
+ enable = 1'b1;
+@@ -824,13 +678,10 @@
+ enable = 1'b0;
+ #800000;
+ //Output:5.866842281071894e-005
+-if (out==64'h3F0EC257A882625F)
+-	$display($time,"ps Answer is correct %h", out);
+-else
+-	$display($time,"ps Error! out is incorrect %h", out);
++record_check("original_result","out",out,64'h3F0EC257A882625F,64'hffffffffffffffff,0,(out==64'h3F0EC257A882625F));
+ 
+ // end of paste
+-$finish;
++finish_run();
+ end 
+ 	
+ always
+@@ -842,4 +693,48 @@
+ 	#5000; 
+ end
+ 
++
++// Diagnostic instrumentation: no delays in either comparison task.
++reg [63:0] observed_value_dut=0, observed_value_ref=0;
++integer checks_done=0, failures=0, timing_checks_done=0, timing_failures=0;
++task automatic record_check(input string id, input string signal_name,
++    input [63:0] actual, expected_value, mask, input integer tolerance,
++    input passed);
++begin
++    checks_done=checks_done+1;
++    observed_value_dut=actual & mask; observed_value_ref=expected_value & mask;
++    $display("FPU_OBSERVATION {\"check_index\":%0d,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\"}", checks_done,id,signal_name,test_time.ticks(),actual,expected_value);
++    if (passed !== 1'b1 || (^actual === 1'bx)) begin
++        failures=failures+1;
++        $display("FPU_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"%016h\",\"tolerance\":%0d}",checks_done,id,signal_name,test_time.ticks(),actual,expected_value,mask,tolerance);
++    end
++    $display("FPU_CHECK_DONE %0d",checks_done);
++end
++endtask
++task automatic record_timing(input string id, input [63:0] elapsed_ps, minimum_ps);
++begin
++    timing_checks_done=timing_checks_done+1;
++    observed_value_dut=elapsed_ps; observed_value_ref=minimum_ps;
++    $display("FPU_TIMING_OBSERVATION {\"check_id\":\"%s\",\"time_tick\":%0d,\"elapsed_ps\":%0d,\"minimum_ps\":%0d}",id,test_time.ticks(),elapsed_ps,minimum_ps);
++    if (elapsed_ps < minimum_ps) begin
++        failures=failures+1; timing_failures=timing_failures+1;
++        $display("FPU_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"serial_timing\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"ffffffffffffffff\",\"tolerance\":0,\"comparison\":\"minimum_interval_ps\"}",checks_done,id,test_time.ticks(),elapsed_ps,minimum_ps);
++    end
++end
++endtask
++task automatic finish_run;
++begin
++    $display("FPU_SUMMARY {\"checks\":%0d,\"failures\":%0d,\"timing_checks\":%0d,\"timing_failures\":%0d}",checks_done,failures,timing_checks_done,timing_failures);
++    if(checks_done==50 && failures==0) $display("FPU_TEST_PASS");
++    $finish;
++end
++endtask
++initial begin $dumpfile("wave.vcd"); $dumpvars(0,tb); end
++initial begin #100000000; $display("FPU_INPUT_ERROR watchdog"); $finish; end
+ endmodule
++
++module __chipverilog_tb_time;
++    timeunit 1ps;
++    timeprecision 1ps;
++    function automatic time ticks(); ticks=$time; endfunction
++endmodule

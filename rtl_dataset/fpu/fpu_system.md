@@ -13,10 +13,14 @@ fields, performs the selected arithmetic operation, applies rounding and
 special-value handling, and publishes the result and status flags when the
 operation completes. All operations are synchronous to a single clock domain.
 
-The following sections describe the arithmetic functions and their data
-requirements. They do not prescribe a module hierarchy or internal interfaces.
+Arithmetic execution is multi-cycle: addition, subtraction and multiplication
+advance registered intermediate values, division generates quotient bits
+iteratively, and rounding and special-value handling also use registered
+results. Completion has a fixed latency for each selected operation; a
+single-cycle arithmetic function with unconstrained completion timing does
+not describe this system.
 
-### 1.1 Top-Level Interface
+## 2. Top-Level Interface
 
 ```verilog
 module fpu (
@@ -54,25 +58,7 @@ module fpu (
 | `exception` | Output | 1 | Summary of exception conditions |
 | `invalid` | Output | 1 | Invalid arithmetic operation or signaling NaN input |
 
-### 1.2 Operation and Rounding-Mode Selection
-
-| `fpu_op` | Operation |
-|---|---|
-| `3'b000` | Addition: `opa + opb` |
-| `3'b001` | Subtraction: `opa - opb` |
-| `3'b010` | Multiplication: `opa * opb` |
-| `3'b011` | Division: `opa / opb` |
-
-Other operation codes are unused.
-
-| `rmode` | Rounding mode |
-|---|---|
-| `2'b00` | Round to nearest, using the increment rule in Section 5 |
-| `2'b01` | Round toward zero |
-| `2'b10` | Round toward positive infinity |
-| `2'b11` | Round toward negative infinity |
-
-### 1.3 Operational Overview
+## 3. Operation Flow
 
 1. When `rst` is asserted, clear the result, completion indication, and status
    flags.
@@ -85,7 +71,27 @@ Other operation codes are unused.
    inexactness. Replace the rounded result when a special result is required.
 7. Assert `ready` when the final `out` and all status flags are valid.
 
-## 2. Floating-Point Representation
+## 4. Functional Requirements
+
+### 4.1 Operation and Rounding-Mode Selection
+
+| `fpu_op` | Operation |
+|---|---|
+| `3'b000` | Addition: `opa + opb` |
+| `3'b001` | Subtraction: `opa - opb` |
+| `3'b010` | Multiplication: `opa * opb` |
+| `3'b011` | Division: `opa / opb` |
+
+Other operation codes are unused.
+
+| `rmode` | Rounding mode |
+|---|---|
+| `2'b00` | Round to nearest, using the increment rule in Section 4.5 |
+| `2'b01` | Round toward zero |
+| `2'b10` | Round toward positive infinity |
+| `2'b11` | Round toward negative infinity |
+
+### 4.2 Floating-Point Representation
 
 The operands use the IEEE-754 double-precision field layout:
 
@@ -118,9 +124,16 @@ A 12-bit extended exponent allows detection of exponent overflow beyond the
 11-bit encoded exponent. These quantities describe the arithmetic behavior;
 they are not additional external ports.
 
-## 3. Addition and Subtraction
+### 4.3 Addition and Subtraction
 
-### 3.1 Effective Arithmetic Operation
+Addition and subtraction advance only while their arithmetic progression is
+enabled for the active operation. On an enabled rising edge, each registered
+calculation reads the values stored before that edge. With progression
+disabled, retain all intermediate and result registers. Reset clears them.
+The captured operands remain stable while these registered calculations
+settle; this is not an independently valid stream of new operands each clock.
+
+#### Effective Arithmetic Operation
 
 The signs of the operands determine the magnitude operation:
 
@@ -131,7 +144,7 @@ The signs of the operands determine the magnitude operation:
 | Subtraction | Same | Subtract the smaller magnitude from the larger |
 | Subtraction | Different | Add magnitudes |
 
-### 3.2 Significand Alignment and Addition
+#### Significand Alignment and Addition
 
 Aligned significand addition is used when the operands have the same effective
 sign. The result sign equals `opa[63]`.
@@ -175,7 +188,16 @@ shifted result remains nonzero but discarded low-order bits contain ones,
 those discarded bits are not all folded back into the aligned significand.
 This behavior affects the remainder bits used for rounding and inexactness.
 
-### 3.3 Magnitude Subtraction and Sign Selection
+For addition, field extraction is registered first. Exponent comparison uses
+the stored fields, and selection of large and small operands uses the
+previously registered comparison, rather than a comparison of live inputs.
+Denormal detection, exponent difference, hidden-bit insertion, alignment,
+limited-sticky selection, the sum, carry adjustment and denormal-to-normal
+correction advance through their registered dependencies on successive
+active edges. The corrected exponent uses the preceding denormal-transition
+indication, not a new indication computed on that same edge.
+
+#### Magnitude Subtraction and Sign Selection
 
 Magnitude subtraction is used for same-sign subtraction and opposite-sign
 addition. Compare operand magnitudes using exponent first and fraction second.
@@ -213,9 +235,31 @@ intermediate difference right by one additional bit. The resulting extended
 significand has a reserved leading zero, a leading-integer position, the
 52-bit fraction candidate, and two low-order remainder bits.
 
-## 4. Multiplication and Division
+For subtraction, exponent/fraction comparisons are registered from the
+stored operand fields. The greater-or-equal magnitude decision is registered
+from those previous comparisons. Both sign selection and large/small operand
+selection use that previous decision; do not recompute it from live operands.
+The selected fields, normal/denormal indications, alignment distance,
+extended significands, aligned smaller value and limited-sticky selection
+are registered before the raw difference is registered.
 
-### 4.1 Multiplication
+Leading-zero detection is combinational on the registered difference, and
+its count is then registered before normalization. Register whether that
+count exceeds the available exponent and whether it equals 55. Normalization
+uses the preceding exponent-limit comparison. The final exponent uses the
+preceding zero-difference indication and normalized exponent. The final
+significand uses the preceding normalized difference; its additional
+normal-to-denormal shift is determined from the selected large exponent
+and normalized exponent present before that edge. Preserve these
+register-to-register dependencies and their multi-cycle latency.
+
+The post-normalization exponent for aligned addition and magnitude
+subtraction is 11 bits; zero-extend it when forming the common 12-bit
+extended exponent used by rounding and exception handling.
+
+### 4.4 Multiplication and Division
+
+#### Multiplication
 
 Multiplication extracts each operand's sign, exponent, and fraction fields,
 forms 53-bit significands, computes a 106-bit significand product, adjusts the
@@ -229,6 +273,11 @@ result_sign = opa[63] XOR opb[63]
 
 A normalized operand receives a hidden leading 1; a denormalized operand
 receives a hidden leading 0. The complete significand product is 106 bits.
+The 53-by-53 multiplication is decomposed into smaller partial products,
+including 24-by-17, 24-by-2, 17-by-17, 17-by-19, 12-by-17 and 12-by-19
+bit products. Combine these through registered intermediate sums to
+reconstruct the full 106-bit product. This partial-product accumulation
+advances over successive active clock edges.
 
 The exponent calculation includes the normalization status of both operands:
 
@@ -262,9 +311,18 @@ rounding is:
 The upper zero is reserved. `P[105:52]` contains the leading significand bit,
 fraction bits, and a guard bit. The low bit is formed by OR-reducing the lower
 product bits. Final rounding, special-value replacement, and result packing
-follow Sections 5 and 6.
+follow Sections 4.5 and 4.6.
 
-### 4.2 Division
+The multiplication fields, significands, partial products, intermediate sums,
+normalization decisions, adjusted product and exponent are registered. They
+advance on active arithmetic clocks and hold otherwise; synchronous reset
+clears them. Each calculation uses the previous registered values. The
+56-bit rounding quantity is assembled combinationally from the final
+registered product and the registered low-bit reduction; it is not another
+independently clocked result. Keep the captured operands stable throughout
+execution so the sign, exponent and product describe the same operation.
+
+#### Division
 
 Division treats `opa` as the dividend and `opb` as the divisor. The result sign
 is `opa[63] XOR opb[63]`.
@@ -273,8 +331,10 @@ Expand the fractions into 54-bit significands. For normalized operands,
 insert the implicit leading 1. For denormalized operands, leading-zero
 detection determines the left shift needed before forming the significand.
 
-Division uses a binary long-division compare/subtract/shift process. The
-divisor remains fixed during quotient generation:
+Load the normalized dividend and divisor after the registered launch
+progression has reached the division calculation. Division uses a binary
+long-division compare/subtract/shift process. The divisor remains fixed
+during quotient generation:
 
 1. Compare the current dividend with the divisor.
 2. If the dividend is greater than or equal to the divisor, set the selected
@@ -282,6 +342,12 @@ divisor remains fixed during quotient generation:
 3. If the dividend is smaller, clear the selected quotient bit and shift the
    dividend left unchanged.
 4. Continue quotient generation with a countdown initialized from 53.
+
+Each active iteration generates one quotient bit and updates the stored
+partial dividend for the next iteration. Do not replace this clocked loop
+with all quotient iterations in one cycle. The operation controller tracks
+the division latency through iteration, normalization, rounding and final
+special-value selection before reporting completion.
 
 The initial biased exponent is:
 
@@ -299,7 +365,7 @@ sticky bit by OR-reducing the lower aligned remainder bits. The resulting
 sign, 12-bit exponent, and 56-bit extended significand undergo the rounding
 and special-value handling described below.
 
-## 5. Rounding and Result Packing
+### 4.5 Rounding and Result Packing
 
 Rounding uses the selected arithmetic sign, a 56-bit extended significand `M`,
 and a 12-bit exponent `E`. The two low-order bits of `M` carry remainder
@@ -340,7 +406,15 @@ Keep the 12-bit rounded exponent for overflow detection. Infinity, NaN,
 overflow/underflow replacement, and status flags are determined separately
 from this ordinary rounding calculation.
 
-## 6. Special Values and Exception Conditions
+Rounding is registered: first register the incremented significand, then
+perform carry-based shift/exponent adjustment, select the incremented or
+unmodified quantity, and register the packed result and final exponent.
+Calculations at an edge use intermediate values from before that edge.
+Rounding progression updates every clock, independently of whether arithmetic
+progression is enabled. Synchronous reset clears all rounding state and
+outputs. Final publication still waits for operation completion.
+
+### 4.6 Special Values and Exception Conditions
 
 Special-value handling uses the original operands and operation, the rounded
 candidate result, its 12-bit exponent, and the two low-order remainder bits
@@ -348,11 +422,11 @@ from the arithmetic calculation. It determines whether the candidate can
 pass through or must be replaced by NaN, infinity, the largest finite value,
 or signed zero.
 
-### 6.1 Operand Classification and Invalid Arithmetic
+#### Operand Classification and Invalid Arithmetic
 
 Detect positive and negative zero, quiet NaN, signaling NaN, positive and
 negative infinity, and general infinity using the field definitions in
-Section 2.
+Section 4.2.
 
 The invalid infinity combinations for addition and subtraction are:
 
@@ -374,7 +448,7 @@ A signaling NaN input asserts `invalid`. If an input is a NaN, use the selected
 input NaN payload with its quiet bit set; operand A has priority when it is
 NaN, otherwise select operand B.
 
-### 6.2 Infinity and Largest-Finite Substitution
+#### Infinity and Largest-Finite Substitution
 
 The infinity-output condition is asserted for valid infinity-producing
 addition/subtraction, multiplication, or division, for nonzero division by
@@ -394,7 +468,7 @@ special-value substitution.
 Infinity magnitude is exponent 2047 with a zero fraction. Largest-finite
 magnitude is exponent 2046 with an all-ones fraction.
 
-### 6.3 Underflow and Signed-Zero Substitution
+#### Underflow and Signed-Zero Substitution
 
 Underflow covers the following selected underflow-to-zero cases:
 
@@ -407,7 +481,7 @@ The replacement is signed zero, with the sign taken from the rounded
 candidate result. A nonzero denormal result does not by itself assert
 underflow.
 
-### 6.4 NaN Payload and Result Selection
+#### NaN Payload and Result Selection
 
 If an input NaN is selected, construct its magnitude as:
 
@@ -437,15 +511,23 @@ Result substitution has the following priority:
 Thus NaN replacement has the highest priority, followed by infinity replacement,
 then underflow replacement, then the normal rounded result.
 
-## 7. Status Flags and Completion
+Special-value classification, operation decoding, combined triggers, payload
+selection, the underflow substitution, the infinity/maximum-finite
+substitution and the final NaN substitution are registered calculations.
+Each depends on the preceding registered conditions and results, not newly
+computed values from the same edge. Final flags and the selected result are
+also registered. Advance this processing while enabled for the active
+operation, hold its state otherwise, and clear it on synchronous reset.
+An ordinary inexact result can select this final processing result even when
+no special constant replaces the rounded value.
 
-### 7.1 Status-Flag Conditions
+### 4.7 Status-Flag Conditions
 
 | Flag | Condition |
 |---|---|
 | `invalid` | Signaling NaN input, invalid infinity addition/subtraction, zero times infinity, zero/zero, or infinity/infinity |
 | `overflow` | Infinity-output condition is asserted and neither input is NaN |
-| `underflow` | One of the selected underflow-to-zero conditions in Section 6.3 |
+| `underflow` | One of the selected underflow-to-zero conditions in Section 4.6 under Underflow and Signed-Zero Substitution |
 | `inexact` | Either arithmetic remainder bit is 1, or infinity-output/underflow handling is active, provided neither input is NaN |
 | `exception` | OR of the invalid, overflow, underflow, and inexact conditions |
 
@@ -453,18 +535,28 @@ Inexactness is determined from the arithmetic remainder information and the
 special-value triggers. It can be asserted even when the final value is not
 replaced by a special constant.
 
-### 7.2 Reset and Operation Completion
+## 5. Timing and Reset
 
 All sequential state and outputs use rising edges of `clk`. Reset is
 synchronous and active high. When `rst` is asserted, clear the result,
 completion indication, and all status flags to zero, and cancel the current
 operation.
 
-A new operation is initiated by a rising transition of `enable`. Capture the
-operands, operation code, and rounding mode for that operation. Retain the
-captured values while computing the result so later input changes do not
-alter the active operation. Hold `enable` high for two clock cycles during
-request initiation, then return it low before starting the next operation.
+A new operation is initiated by a sampled low-to-high transition of `enable`.
+The request is registered before the operands and control fields are
+captured. Keep `opa`, `opb`, `fpu_op` and `rmode` stable through request
+initiation and capture; hold `enable` high for two clock cycles during this
+initiation, then return it low before the next request. A continuously high
+`enable` does not repeatedly start operations.
+
+Retain the captured values while computing the result so later input changes
+do not alter the active operation. The external `enable` is a start request,
+not a requirement to hold it high throughout the arithmetic. Internal
+arithmetic enables govern registered advancement and hold behavior.
+Clear the completion indication when accepting a new operation. The selected
+opcode determines a fixed multi-cycle completion schedule that includes
+arithmetic, rounding and exception propagation. Do not report completion
+merely because an early arithmetic candidate is available.
 
 When the operation completes, publish the final result and all five status
 flags together and assert `ready`. The flags describe the completed operation.

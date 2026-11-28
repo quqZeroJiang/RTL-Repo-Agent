@@ -22,15 +22,16 @@ def warm_sdk_platform_metadata():
 
 
 class WhitespaceBody(httpx.AsyncByteStream):
-    def __init__(self, initial=" ", final=None):
+    def __init__(self, initial=" ", final=None, delay=0.06):
         self.initial = initial
         self.final = final
+        self.delay = delay
         self.closed = False
 
     async def __aiter__(self):
         yield wire(self.initial)
         if self.final is not None:
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(self.delay)
             yield wire(self.final, "stop")
             yield b"data: [DONE]\n\n"
         else:
@@ -65,11 +66,13 @@ def test_whitespace_preserved_but_cannot_start_or_extend_progress(tmp_path, monk
 
 
 def test_delayed_effective_body_uses_first_content_window_not_idle_window(tmp_path):
-    body = WhitespaceBody(final='{"ok":true}')
+    body = WhitespaceBody(final='{"ok":true}', delay=1.2)
     async def handler(request):
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=3,
-        first_content_timeout_seconds=2, idle_timeout_seconds=0.04)
+    # Keep delay > idle to test phase selection, with time for SDK decoding and
+    # durable status writes on WSL. Exact clock edges are checked above.
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=15,
+        first_content_timeout_seconds=10, idle_timeout_seconds=1)
     assert run().choices[0].message.content == ' {"ok":true}'
     assert body.closed and all(c.is_closed() for c in clients)
     assert any(s["content_chars"] and s["effective_content_chars"] == 0 for s in snapshots)
@@ -110,8 +113,8 @@ def test_no_content_timeout_retries_once_from_scratch_then_succeeds(tmp_path, mo
             content=wire('{"ok":true}', "stop") + b"data: [DONE]\n\n")
     # This checks retry semantics, not subsecond SDK/durable-filesystem speed.
     # Keep a shared deadline with room for both attempt status publications.
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=5,
-        first_content_timeout_seconds=0.5, retry_first_content_timeout=True)
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=15,
+        first_content_timeout_seconds=3, retry_first_content_timeout=True)
     assert run().choices[0].message.content == '{"ok":true}'
     assert calls[0] == calls[1] and len(calls) == 2
     retry = next(s for s in snapshots if s["status"] == "retrying")
@@ -196,8 +199,9 @@ def test_sdk_default_read_timeout_cannot_preempt_call_budget(tmp_path):
 def test_generation_and_retrieval_use_uniform_supervision_defaults():
     llm = PlannerLLMClient(backend=lambda **kwargs: None)
     stage5 = llm.request_options(stage="stage5_codegen", module="toy")
-    assert (stage5.total_timeout_seconds, stage5.first_content_timeout_seconds, stage5.idle_timeout_seconds) == (600, 240, 120)
-    assert stage5.retry_first_content_timeout and stage5.max_retries == 1
+    assert (stage5.total_timeout_seconds, stage5.first_content_timeout_seconds, stage5.idle_timeout_seconds) == (900, 600, 120)
+    assert not stage5.retry_first_content_timeout and stage5.max_retries == 1
+    assert stage5.reasoning_timeout_seconds == 600 and not stage5.retry_idle_timeout
     for stage, retrieval in [("stage3_module_skeletons", False), ("stage4_spec_blocks", True)]:
         options = llm.request_options(stage=stage, module="toy", retrieval=retrieval)
         assert options.first_content_timeout_seconds == (120 if retrieval else 480)

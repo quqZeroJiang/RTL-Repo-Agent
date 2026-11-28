@@ -1,0 +1,308 @@
+--- official-resources
++++ i2c_master_testbench.sv
+@@ -37,7 +37,7 @@
+ 
+ //  CVS Log
+ //
+-//  $Id: tst_bench_top.v,v 1.8 2006-09-04 09:08:51 rherveille Exp $
++//  $Id: tb.v,v 1.8 2006-09-04 09:08:51 rherveille Exp $
+ //
+ //  $Date: 2006-09-04 09:08:51 $
+ //  $Revision: 1.8 $
+@@ -66,9 +66,10 @@
+ //               Added headers.
+ //
+ 
+-`include "timescale.v"
+-
+-module tst_bench_top();
++`include "originals/timescale.v"
++
++module tb;
++  __chipverilog_tb_time test_time();
+ 
+ 	//
+ 	// wires && regs
+@@ -81,7 +82,8 @@
+ 	wire we;
+ 	wire stb;
+ 	wire cyc;
+-	wire ack;
++	wire ack, ack0, ack1;
++	assign ack=(stb0 & ack0) | (stb1 & ack1);
+ 	wire inta;
+ 
+ 	reg [7:0] q, qq;
+@@ -112,7 +114,7 @@
+ 	always #5 clk = ~clk;
+ 
+ 	// hookup wishbone master model
+-	wb_master_model #(8, 32 u0 (
++	wb_master_model #(8, 32) u0 (
+ 		.clk(clk),
+ 		.rst(rstn),
+ 		.adr(adr),
+@@ -130,10 +132,10 @@
+ 	wire stb0 = stb & ~adr[3];
+ 	wire stb1 = stb &  adr[3];
+ 
+-	assign dat_i = ({{8'd8}{stb0}} & dat0_i) | ({{8'd8}{stb1}} & dat1_i);
++	assign dat_i = ({8{stb0}} & dat0_i) | ({8{stb1}} & dat1_i);
+ 
+ 	// hookup wishbone_i2c_master core
+-	i2c_master_top i2c_top (
++	i2c_master_top dut (
+ 
+ 		// wishbone interface
+ 		.wb_clk_i(clk),
+@@ -145,7 +147,7 @@
+ 		.wb_we_i(we),
+ 		.wb_stb_i(stb0),
+ 		.wb_cyc_i(cyc),
+-		.wb_ack_o(ack),
++		.wb_ack_o(ack0),
+ 		.wb_inta_o(inta),
+ 
+ 		// i2c signals
+@@ -168,7 +170,7 @@
+ 		.wb_we_i(we),
+ 		.wb_stb_i(stb1),
+ 		.wb_cyc_i(cyc),
+-		.wb_ack_o(ack),
++		.wb_ack_o(ack1),
+ 		.wb_inta_o(inta),
+ 
+ 		// i2c signals
+@@ -200,7 +202,7 @@
+ 	  begin
+ 	      `ifdef WAVES
+ 	         $shm_open("waves");
+-	         $shm_probe("AS",tst_bench_top,"AS");
++	         $shm_probe("AS",tb,"AS");
+ 	         $display("INFO: Signal dump enabled ...\n\n");
+ 	      `endif
+ 
+@@ -210,8 +212,8 @@
+ 	      $display("\nstatus: %t Testbench started\n\n", $time);
+ 
+ //	      $dumpfile("bench.vcd");
+-//	      $dumpvars(1, tst_bench_top);
+-//	      $dumpvars(1, tst_bench_top.i2c_slave);
++//	      $dumpvars(1, tb);
++//	      $dumpvars(1, tb.i2c_slave);
+ 
+ 	      // initially values
+ 	      clk = 0;
+@@ -220,7 +222,7 @@
+ 	      rstn = 1'b1; // negate reset
+ 	      #2;
+ 	      rstn = 1'b0; // assert reset
+-	      repeat(1 @(posedge clk);
++	      repeat(1) @(posedge clk);
+ 	      rstn = 1'b1; // negate reset
+ 
+ 	      $display("status: %t done reset", $time);
+@@ -352,10 +354,7 @@
+ 
+ 	      // check data just received
+ 	      u0.wb_read(1, RXR, qq);
+-	      if(qq !== 8'ha5)
+-	        $display("\nERROR: Expected a5, received %x at time %t", qq, $time);
+-	      else
+-	        $display("status: %t received %x", $time, qq);
++	      record_check("original_readback","wb_dat_o",qq,8'ha5,255,0,(qq === 8'ha5));
+ 
+ 	      // read data from slave
+ 	      u0.wb_write(1, CR,      8'h20); // set command (read, ack_read)
+@@ -369,10 +368,7 @@
+ 
+ 	      // check data just received
+ 	      u0.wb_read(1, RXR, qq);
+-	      if(qq !== 8'h5a)
+-	        $display("\nERROR: Expected 5a, received %x at time %t", qq, $time);
+-	      else
+-	        $display("status: %t received %x", $time, qq);
++	      record_check("original_readback","wb_dat_o",qq,8'h5a,255,0,(qq === 8'h5a));
+ 
+ 	      // read data from slave
+ 	      u0.wb_write(1, CR,      8'h20); // set command (read, ack_read)
+@@ -430,8 +426,7 @@
+ 
+ 	      // slave should have send NACK
+ 	      $display("status: %t Check for nack", $time);
+-	      if(!q[7])
+-	        $display("\nERROR: Expected NACK, received ACK\n");
++	      record_check("original_invalid_address_nack","wb_dat_o",q[7],1,1,0,(q[7] === 1'b1));
+ 
+ 	      // read data from slave
+ 	      u0.wb_write(1, CR,      8'h40); // set command (stop)
+@@ -445,9 +440,47 @@
+ 
+ 	      #250000; // wait 250us
+ 	      $display("\n\nstatus: %t Testbench done", $time);
+-	      $finish;
++	      finish_run();
+ 	  end
+ 
++
++// Diagnostic instrumentation: no delays in either comparison task.
++reg [63:0] observed_value_dut=0, observed_value_ref=0;
++integer checks_done=0, failures=0, timing_checks_done=0, timing_failures=0;
++task automatic record_check(input string id, input string signal_name,
++    input [63:0] actual, expected_value, mask, input integer tolerance,
++    input passed);
++begin
++    checks_done=checks_done+1;
++    observed_value_dut=actual & mask; observed_value_ref=expected_value & mask;
++    $display("I2C_OBSERVATION {\"check_index\":%0d,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\"}", checks_done,id,signal_name,test_time.ticks(),actual,expected_value);
++    if (passed !== 1'b1 || (^actual === 1'bx)) begin
++        failures=failures+1;
++        $display("I2C_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"%016h\",\"tolerance\":%0d}",checks_done,id,signal_name,test_time.ticks(),actual,expected_value,mask,tolerance);
++    end
++    $display("I2C_CHECK_DONE %0d",checks_done);
++end
++endtask
++task automatic record_timing(input string id, input [63:0] elapsed_ps, minimum_ps);
++begin
++    timing_checks_done=timing_checks_done+1;
++    observed_value_dut=elapsed_ps; observed_value_ref=minimum_ps;
++    $display("I2C_TIMING_OBSERVATION {\"check_id\":\"%s\",\"time_tick\":%0d,\"elapsed_ps\":%0d,\"minimum_ps\":%0d}",id,test_time.ticks(),elapsed_ps,minimum_ps);
++    if (elapsed_ps < minimum_ps) begin
++        failures=failures+1; timing_failures=timing_failures+1;
++        $display("I2C_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"serial_timing\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"ffffffffffffffff\",\"tolerance\":0,\"comparison\":\"minimum_interval_ps\"}",checks_done,id,test_time.ticks(),elapsed_ps,minimum_ps);
++    end
++end
++endtask
++task automatic finish_run;
++begin
++    $display("I2C_SUMMARY {\"checks\":%0d,\"failures\":%0d,\"timing_checks\":%0d,\"timing_failures\":%0d}",checks_done,failures,timing_checks_done,timing_failures);
++    if(checks_done==5 && failures==0) $display("I2C_TEST_PASS");
++    $finish;
++end
++endtask
++initial begin $dumpfile("wave.vcd"); $dumpvars(0,tb); end
++initial begin #20000000; $display("I2C_INPUT_ERROR watchdog"); $finish; end
+ endmodule
+ 
+ module delay (in, out);
+@@ -462,6 +495,12 @@
+ endmodule
+ 
+ 
++
++module __chipverilog_tb_time;
++    timeunit 1ps;
++    timeprecision 1ps;
++    function automatic time ticks(); ticks=$time; endfunction
++endmodule
+ 
+ ///////////////////////////////////////////////////////////////////////
+ ////                                                               ////
+@@ -512,7 +551,7 @@
+ //
+ // Change History:
+ //
+-`include "timescale.v"
++`include "originals/timescale.v"
+ 
+ module wb_master_model(clk, rst, adr, din, dout, cyc, stb, we, sel, ack, err, rty);
+ 
+@@ -566,8 +605,7 @@
+ //
+ 
+ task wb_write;
+-	input   delay;
+-	integer delay;
++	input integer delay;
+ 
+ 	input	[awidth -1:0]	a;
+ 	input	[dwidth -1:0]	d;
+@@ -608,8 +646,7 @@
+ //
+ 
+ task wb_read;
+-	input   delay;
+-	integer delay;
++	input integer delay;
+ 
+ 	input	 [awidth -1:0]	a;
+ 	output	[dwidth -1:0]	d;
+@@ -651,8 +688,7 @@
+ //
+ 
+ task wb_cmp;
+-	input   delay;
+-	integer delay;
++	input integer delay;
+ 
+ 	input [awidth -1:0]	a;
+ 	input	[dwidth -1:0]	d_exp;
+@@ -660,8 +696,7 @@
+ 	begin
+ 		wb_read (delay, a, q);
+ 
+-		if (d_exp !== q)
+-			$display("Data compare error. Received %h, expected %h at time %t", q, d_exp, $time);
++		tb.record_check("original_register_read","wb_dat_o",q,d_exp,255,0,(d_exp === q));
+ 	end
+ endtask
+ 
+@@ -737,7 +772,7 @@
+ //               Added headers.
+ //
+ 
+-`include "timescale.v"
++`include "originals/timescale.v"
+ 
+ module i2c_slave_model (scl, sda);
+ 
+@@ -937,7 +972,7 @@
+ 	                    begin
+ 	                        state <= #1 data_ack;
+ 	                        mem_adr <= #2 mem_adr + 8'h1;
+-	                        sda_o <= #1 (rw && (mem_adr <= 15 ); // send ack on write, receive ack on read
++	                        sda_o <= #1 (rw && (mem_adr <= 15 )); // send ack on write, receive ack on read
+ 
+ 	                        if(rw)
+ 	                          begin
+@@ -1023,9 +1058,37 @@
+ 	  $setup(posedge tst_sta, posedge tst_sto, normal_tbuf); // stop to start time
+ 	endspecify
+ 
++
++// Equivalent observers for the six ORIGINAL specify timing checks.
++time mon_scl_rise, mon_scl_fall, mon_start;
++time mon_now;
++reg mon_have_rise=0, mon_have_fall=0, mon_have_start=0;
++reg mon_have_sta_pulse=0;
++time mon_sta_pulse;
++always @(posedge scl) begin
++    mon_now=tb.test_time.ticks();
++    if(mon_have_fall) tb.record_timing("official_scl_low",mon_now-mon_scl_fall,4700000);
++    mon_scl_rise=mon_now; mon_have_rise=1;
++end
++always @(negedge scl) begin
++    mon_now=tb.test_time.ticks();
++    if(mon_have_rise) tb.record_timing("official_scl_high",mon_now-mon_scl_rise,4000000);
++    if(mon_have_start) tb.record_timing("official_start_hold",mon_now-mon_start,4000000);
++    mon_scl_fall=mon_now; mon_have_fall=1;
++end
++always @(negedge sda) if(scl===1'b1) begin
++    mon_now=tb.test_time.ticks();
++    if(mon_have_rise) tb.record_timing("official_start_setup",mon_now-mon_scl_rise,4700000);
++    mon_start=mon_now; mon_have_start=1;
++end
++always @(posedge sda) if(scl===1'b1) begin
++    mon_now=tb.test_time.ticks();
++    if(mon_have_rise) tb.record_timing("official_stop_setup",mon_now-mon_scl_rise,4000000);
++end
++always @(posedge tst_sta) begin mon_sta_pulse=tb.test_time.ticks(); mon_have_sta_pulse=1; end
++always @(posedge tst_sto) if(mon_have_sta_pulse)
++    tb.record_timing("official_tbuf_sta_to_sto",tb.test_time.ticks()-mon_sta_pulse,4700000);
++
+ endmodule
+ 
+ 
+-
+-`timescale 1ns / 10ps
+-

@@ -7,9 +7,12 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from urllib.parse import urlsplit
 
 import yaml
+
+from zerorepo.config.paths import realbench_root, verilator_bin
 
 from .common import expand, protect_config, redact
 from .verification import inspect_task
@@ -17,7 +20,10 @@ from .verification import inspect_task
 BUILTINS = ("zerorepo", "codex", "claude_code")
 
 
-def discover_tasks(dataset: Path) -> dict[str, dict]:
+def discover_tasks(dataset: Path, benchmark: str = "rtl_dataset") -> dict[str, dict]:
+    if benchmark == "realbench":
+        from .realbench import discover
+        return discover(dataset)
     tasks = {}
     if not dataset.is_dir():
         raise ValueError(f"Dataset directory does not exist: {dataset}")
@@ -84,11 +90,7 @@ def python_binary(config: dict) -> str:
 
 def toolchain_bin(config: dict) -> str:
     configured = config.get("experiments", {}).get("toolchain_bin") or config.get("rtl_debug", {}).get("toolchain_bin")
-    if configured:
-        return str(Path(configured).expanduser().resolve())
-    found = shutil.which("verilator")
-    fallback = Path.home() / "miniconda3/envs/realbench/bin/verilator"
-    return str(Path(found).parent) if found else str(fallback.parent) if fallback.is_file() else ""
+    return verilator_bin(configured or "")
 
 
 def agent_options(config: dict, agent: str) -> dict:
@@ -147,11 +149,21 @@ def check_neo4j(config: dict) -> dict:
     result = {"status": "ready", "uri": uri, "errors": [], "warnings": []}
     try:
         from neo4j import GraphDatabase, Query
-        with GraphDatabase.driver(uri, auth=(user, password), connection_timeout=3,
-                                  connection_acquisition_timeout=5, max_transaction_retry_time=0) as driver:
-            driver.verify_connectivity()
-            with driver.session() as session:
-                session.run(Query("RETURN 1 AS ok", timeout=5)).single()
+        from neo4j.exceptions import ServiceUnavailable, SessionExpired
+        for attempt in range(3):
+            try:
+                with GraphDatabase.driver(uri, auth=(user, password), connection_timeout=3,
+                                          connection_acquisition_timeout=5, max_transaction_retry_time=0) as driver:
+                    driver.verify_connectivity()
+                    with driver.session() as session:
+                        # A new driver discards defunct pooled connections. This
+                        # probe is read-only; never retry auth/query errors.
+                        session.run(Query("RETURN 1 AS ok", timeout=30)).single()
+                break
+            except (ServiceUnavailable, SessionExpired):
+                if attempt == 2:
+                    raise
+                time.sleep(attempt + 1)
     except Exception as exc:
         _, credentials = protect_config(config)
         diagnostic = redact(str(exc), [*credentials.values(), password])[:1000]
@@ -159,6 +171,8 @@ def check_neo4j(config: dict) -> dict:
         message = f"Neo4j preflight failed ({type(exc).__name__}): {diagnostic}"
         if "Auth" in type(exc).__name__:
             message += "; check rtl_kg.neo4j.user/password"
+        elif "TransactionTimedOut" in str(getattr(exc, "code", "")):
+            message += "; Neo4j accepted the connection but the read-only probe exceeded its 30s transaction timeout; check database startup and resource load"
         else:
             message += "; check that Neo4j is running and rtl_kg.neo4j.uri is reachable"
         result["errors" if str(kg.get("mode", "required")).strip().lower() == "required" else "warnings"].append(message)
@@ -168,7 +182,7 @@ def check_neo4j(config: dict) -> dict:
 def preflight(config: dict, tasks: dict, agents: list[str]) -> dict:
     shared = []
     settings = dict(config.get("experiments", {}))
-    settings.setdefault("reference_root", config.get("rtl_debug", {}).get("oracle_root") or str(Path.home() / "RealBench"))
+    settings.setdefault("reference_root", config.get("rtl_debug", {}).get("oracle_root") or str(realbench_root()))
     if not config["llm"].get("api_key"):
         shared.append("Missing llm.api_key (or its provider environment variable)")
     if config["llm"].get("base_url"):

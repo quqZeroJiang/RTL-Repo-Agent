@@ -143,6 +143,10 @@ Supported LLM Models:
         "--rtl-output-dir", type=str, default=None,
         help="Exact case output directory for one rtl_planner task (no project-name suffix).",
     )
+    parser.add_argument("--rtl-task-context", type=str, default=None,
+                        help="Public module-task boundary JSON, used only with one rtl_planner spec.")
+    parser.add_argument("--rtl-flow", choices=("repo", "module"), default="repo",
+                        help="Select repository architecture planning or fixed-boundary module planning.")
     
     parser.add_argument(
         "--version", "-v",
@@ -151,10 +155,14 @@ Supported LLM Models:
     )
     
     args = parser.parse_args()
+    if args.rtl_flow == "module" and (args.phase != "rtl_planner" or not args.rtl_task_context):
+        parser.error("--rtl-flow module requires --phase rtl_planner and --rtl-task-context")
     if args.rtl_stop_after and args.phase != "rtl_planner":
         parser.error("--plan and --generate require --phase rtl_planner")
     if args.rtl_output_dir and (args.phase != "rtl_planner" or not args.rtl_spec):
         parser.error("--rtl-output-dir requires --phase rtl_planner and one --rtl-spec")
+    if args.rtl_task_context and (args.phase != "rtl_planner" or not args.rtl_spec):
+        parser.error("--rtl-task-context requires --phase rtl_planner and one --rtl-spec")
     return args
 
 
@@ -235,10 +243,13 @@ def setup_logging(args) -> logging.Logger:
 def _run_rtl_planner_case(runner, task_input, args, logger, project_name):
     """Dispatch a cumulative RTL target and report only the stages it executed."""
     target = getattr(args, "rtl_stop_after", None)
-    result = runner.run(
-        task_input, resume=args.resume, end_stage="stage4" if target == "plan" else "stage6",
-        force_rebuild=args.force_rebuild, run_system_debug=target != "generate",
-    )
+    from contextlib import nullcontext
+    from zerorepo.experiments.module_context import syntax_context
+    with syntax_context(task_input) if getattr(task_input, 'module_task_context', None) else nullcontext():
+        result = runner.run(
+            task_input, resume=args.resume, end_stage="stage4" if target == "plan" else "stage6",
+            force_rebuild=args.force_rebuild, run_system_debug=target != "generate",
+        )
     layout = runner.layout
     if target == "plan":
         logger.info("✅ RTL planning completed for %s (Stage4 planning gate passed)", project_name)
@@ -256,13 +267,6 @@ def _run_rtl_planner_case(runner, task_input, args, logger, project_name):
     logger.info("RTL %s finished for %s (status=%s)", label, project_name, result.status)
     logger.info("  - final RTL: %s", layout.rtl)
     logger.info("  - generation report: %s", layout.artifact("stage6_merge.json"))
-    logger.info("  - contract checks: %s", layout.contract_summary())
-    try:
-        contract_result = json.loads(layout.contract_summary().read_text())
-        logger.info("  - contract verification: %s (finite checks; coverage is recorded separately)",
-                    contract_result.get("verification_status", "incomplete"))
-    except (OSError, ValueError):
-        logger.warning("  - contract verification report is unavailable")
     pending = [record.module for record in result.debug_files if record.status in {"fail", "error"}]
     if pending:
         logger.warning("  - modules awaiting syntax repair: %s", ", ".join(pending))
@@ -384,6 +388,8 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
 
                     from zerorepo.rtl_impl.artifact_retention import ArtifactRetention
                     planner_output_root = case_layout.case_root
+                    from zerorepo.rtl_impl.planning_version import require_case_version
+                    require_case_version(planner_output_root)
                     artifact_config = (config.get("rtl_module_planner", {}) or {}).get("artifacts", {})
                     ArtifactRetention(case_layout, (artifact_config or {}).get("retention", "compact")).initialize(spec.project_name)
                     merged_dir = case_layout.rtl
@@ -470,13 +476,22 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
 
                         return image_paths
 
+                    from zerorepo.rtl_spec_reader import public_testbench_top
                     task_input = PlannerTaskInput(
                         task_id=spec.project_name,
+                        required_top_module=public_testbench_top(spec.spec_file_path) or "",
                         spec_md_files=[str(spec.spec_file_path.resolve())],
                         spec_images=_discover_spec_images(),
                         project_type="light_repo_spec2rtl",
                         notes="Standalone RTL module planning run from main.py",
                     )
+                    if getattr(args, "rtl_task_context", None):
+                        from zerorepo.experiments.module_context import load_context
+                        context = load_context(Path(args.rtl_task_context))
+                        task_input.module_task_context = context
+                        task_input.rtl_flow = args.rtl_flow
+                        task_input.required_top_module = context["top_module"]
+                        task_input.top_spec_file = str(spec.spec_file_path.resolve())
 
                     planner_runner = PlannerRunner(
                         output_root=planner_output_root,
@@ -484,7 +499,6 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                         llm_config=planner_llm_config,
                         request_policy=(config.get("rtl_module_planner", {}) or {}).get("request_policy"),
                         execution_policy=(config.get("rtl_module_planner", {}) or {}).get("execution_policy"),
-                        generation_contracts=(config.get("rtl_module_planner", {}) or {}).get("generation_contracts"),
                         retrieval_limits=(config.get("rtl_module_planner", {}) or {}).get("retrieval_limits"),
                         debug_config=RtlDebugConfig.from_mapping(
                             config.get("rtl_debug", {}) or {},
@@ -493,16 +507,6 @@ def run_zerorepo(args, logger: logging.Logger) -> bool:
                         logger=logger,
                         kg_service=kg_service,
                         checkpoint_dir=spec_checkpoint_dir,
-                        temporal_planning_enabled=bool(
-                            (config.get("rtl_module_planner", {}) or {})
-                            .get("temporal_planning", {})
-                            .get("enabled", False)
-                        ),
-                        temporal_failure_policy=str(
-                            (config.get("rtl_module_planner", {}) or {})
-                            .get("temporal_planning", {})
-                            .get("failure_policy", "degrade")
-                        ),
                     )
                     _run_rtl_planner_case(planner_runner, task_input, args, logger, spec.project_name)
                     continue

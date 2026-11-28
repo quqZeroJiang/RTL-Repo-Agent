@@ -216,36 +216,10 @@ class _PlanningKg:
     def query(self, cypher: str, params: dict[str, Any] | None = None, limit: int = 100) -> dict[str, Any]:
         del limit
         params = params or {}
-        if "collect(DISTINCT {fragment:" in cypher:
-            return {
-                "rows": [
-                    {
-                        "module": {"name": "top", "role": "wrapper", "stage2_fingerprint": "s2"},
-                        "specs": [
-                            {
-                                "fragment": {
-                                    "content_hash": self.spec_hash,
-                                    "source_file": "spec.md",
-                                },
-                                "relation": {
-                                    "local_ref": "S001",
-                                    "artifact_path": "plan/stage3/modules/top/spec_context.json",
-                                },
-                            }
-                        ],
-                        "skeleton": {
-                            "artifact_path": "plan/stage3/modules/top/skeleton.json",
-                            "content_hash": "sk-hash",
-                            "input_fingerprint": "s3",
-                        },
-                        "plan": {
-                            "artifact_path": "plan/stage4/modules/top/plan.json",
-                            "skeleton_content_hash": "sk-hash",
-                            "input_fingerprint": "s4",
-                        },
-                    }
-                ]
-            }
+        if 'collect(DISTINCT properties(r))' in cypher:
+            return {'rows': [{'module': {'name': 'top', 'role': 'wrapper'},
+                'requirements': [{'name': 'R1', 'text': 'Output y follows data signal a.', 'source_refs': ['S1']}],
+                'blocks': [{'name': 'B1', 'goal': 'drive y'}]}]}
         if "RETURN p.name AS name" in cypher:
             return {"rows": [{"name": "y", "attrs": {"dir": "output", "width_expr": "[0:0]"}, "path": "top.sv"}]}
         if "UNWIND coalesce" in cypher:
@@ -266,7 +240,7 @@ class _PlanningKg:
 
 def test_read_module_semantics_hydrates_current_planning_kg_artifacts(tmp_path: Path) -> None:
     output_root = tmp_path / "outputs"
-    _write_sidecars(output_root)
+    _write_compact_sidecars(output_root)
     spec_text = "Output y follows data signal a."
     tools = _make_tools(
         tmp_path,
@@ -276,11 +250,41 @@ def test_read_module_semantics_hydrates_current_planning_kg_artifacts(tmp_path: 
 
     result = tools.read_module_semantics("top")
 
-    assert result["source"] == "planning_kg"
-    assert result["spec_fragments"][0]["text"] == spec_text
-    assert result["interface"][0]["name"] == "y"
-    assert result["provenance"]["fingerprints"]["plan_skeleton_content"] == "sk-hash"
-    assert result["neighbors"][0]["instance_name"] == "u_child"
+    assert result['source'] == 'planning_kg'
+    assert result['requirements'][0]['text'] == spec_text
+    assert result['interface'].startswith('module top')
+    assert result['block_order'] == ['B1']
+    assert 'semantic_invariants' not in result and 'provenance' not in result
+    assert result['neighbors'][0]['instance_name'] == 'u_child'
+
+
+def _write_compact_sidecars(root):
+    values = {
+        'plan/state/planning_version.json': {'version': 'planning_compact_v1'},
+        'plan/stage1/requirements.json': [{'id': 'R1', 'text': 'Output y follows data signal a.', 'source_refs': ['S1']}],
+        'plan/stage2/architecture.json': {'selected': {'modules': [
+            {'name': 'top', 'goal': 'wrapper', 'requirement_refs': ['R1'], 'children': ['child']},
+            {'name': 'child', 'goal': 'child', 'requirement_refs': [], 'children': []}]}},
+        'plan/stage3/modules/top/skeleton.json': {'header': 'module top(input a, output y);', 'declarations': '',
+            'blocks': [{'id': 'B1', 'kind': 'combinational', 'goal': 'drive y', 'reads': ['a'],
+                        'writes': ['y'], 'depends_on': [], 'requirement_refs': ['R1'], 'clock_events': []}]},
+        'plan/stage4/modules/top/tasks.json': {'module': 'top', 'block_ids': ['B1']},
+    }
+    for name, value in values.items():
+        path = root / name;path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+
+def test_compact_semantics_sidecar_has_no_legacy_contract_objects(tmp_path):
+    root = tmp_path / 'outputs';_write_compact_sidecars(root)
+    tools = _make_tools(tmp_path, output_root=root)
+    result = tools.read_module_semantics('top', focus_signals=['y'])
+    assert result['source'] == 'sidecar_fallback'
+    assert result['requirements'][0]['id'] == 'R1'
+    assert result['blocks'][0]['id'] == 'B1'
+    assert result['block_order'] == ['B1']
+    assert 'block_behavior_overlays' not in json.dumps(result)
+    assert 'semantic_invariants' not in result
 
 
 class _TraceKg:

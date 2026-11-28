@@ -32,6 +32,13 @@ def load_verifier(path: Path):
 
 def inspect_task(task: dict, settings: dict) -> dict:
     """Read-only preflight. Capture external oracle paths before relocating input."""
+    if task.get("benchmark") == "realbench":
+        from .realbench import inspect, validate_snapshot
+        if task.get("oracle_snapshot"):
+            validate_snapshot(task)
+            return {"errors": [], "calibration_status": "pending_revalidation",
+                    "reference_dir": task["oracle_snapshot"], "reference_files": {}}
+        return inspect(task)
     module = load_verifier(Path(task["verifier"]))
     required = []
     explicit_reference = settings.get("tasks", {}).get(task["name"], {}).get("reference_dir")
@@ -90,9 +97,31 @@ def prepare_module(descriptor: dict):
 
 
 def verify(descriptor_path: Path, generated_dir: Path, output: Path) -> dict:
+    descriptor = read_json(descriptor_path)
+    if descriptor.get("verification_queue"):
+        from .verification_service import request_verify
+        return request_verify(descriptor, generated_dir, output)
+    if descriptor.get("repair_budget_dir"):
+        from .repair_budget import verify_submission
+        return verify_submission(Path(descriptor["repair_budget_dir"]), generated_dir, output,
+                                 lambda source, destination: _verify_unbudgeted(descriptor_path, source, destination))
+    return _verify_unbudgeted(descriptor_path, generated_dir, output)
+
+
+def _verify_unbudgeted(descriptor_path: Path, generated_dir: Path, output: Path) -> dict:
     """The caller sets cwd=output. No process-global chdir in the scheduler."""
     descriptor = read_json(descriptor_path)
     output.mkdir(parents=True, exist_ok=True)
+    if descriptor.get("benchmark") == "realbench":
+        from .realbench import simulate, finish
+        try:
+            calibration = descriptor.get("calibration", {})
+            if calibration.get("status") != "pass":
+                raise ValueError("RealBench original implementation calibration has not passed")
+            return simulate(descriptor, generated_dir, output)
+        except Exception as exc:
+            return finish({"status": "tool_error", "passed": False, "failure_kind": "verification_environment",
+                           "top_module": descriptor["top_module"], "message": f"{type(exc).__name__}: {exc}"}, output)
     result = {"status": "tool_error", "passed": False, "message": "",
               "input_fingerprint": descriptor["input_fingerprint"], "source_dir": str(generated_dir),
               "output_dir": str(output)}
@@ -168,13 +197,18 @@ def verify_system(generated_dir):
     process = subprocess.run(command, cwd=output)
     result_path = output / "evaluation.json"
     result = json.loads(result_path.read_text()) if result_path.is_file() else {{"status": "tool_error", "message": "Verifier exited without a result"}}
-    record = {{"time": time.time(), "status": result["status"], "output": str(output)}}
-    with (Path({str(history)!r}) / "calls.jsonl").open("a") as stream:
-        stream.write(json.dumps(record) + "\\n")
+    record = {{"time": time.time(), "status": result["status"], "output": str(output),
+               "source_fingerprint": result.get("source_fingerprint"), "cached": result.get("cached", False),
+               "candidate_index": result.get("candidate_index"), "repair_rounds_used": result.get("repair_rounds_used")}}
+    if not result.get("budget_managed"):
+        with (Path({str(history)!r}) / "calls.jsonl").open("a") as stream:
+            stream.write(json.dumps(record) + "\\n")
     # Existing ZeroRepo reviewers consume evidence in their own working dir.
     work = Path.cwd().resolve()
     for name in ("wave.vcd", "trace_report.json", "result.json", "evaluation.json", "source_manifest.json", "tb.sv", "compile.log", "sim.log", "compile_output.json", "sim_output.json"):
         source = output / name
+        if not source.is_file() and work != output:
+            (work / name).unlink(missing_ok=True)
         if source.is_file() and work != output:
             shutil.copy2(source, work / name)
     return process.returncode == 0 and result["status"] == "pass", result.get("message", "") + "\\nArtifacts: " + str(output)

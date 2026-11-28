@@ -248,6 +248,11 @@ class RTLKgService:
         self._append_manifest(payload)
         return payload
 
+    def upsert_planning_delta(self, nodes, edges):
+        """Update generated fragment evidence without replacing the projection."""
+        self.initialize()
+        return self._ingestor.ingest(nodes=nodes, edges=edges, mode='delta', repo_uid=self.repo_uid)
+
     def upsert_planning_projection(
         self,
         nodes: List[Dict[str, Any]],
@@ -285,7 +290,8 @@ class RTLKgService:
                 session.run(
                     """
                     MATCH (n {repo_uid:$repo_uid})
-                    WHERE (n:SpecFragment OR n:ModuleSkeleton OR n:ModulePlan)
+                    WHERE (n:SpecFragment OR n:ModuleSkeleton OR n:ModulePlan
+                           OR n:Requirement OR n:FunctionalBlock OR n:DependencyInterface)
                       AND NOT n.uid IN $node_uids
                     DETACH DELETE n
                     """,

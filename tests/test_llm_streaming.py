@@ -233,37 +233,29 @@ def test_multimodal_uses_the_same_streaming_receiver(sdk_factory, monkeypatch, t
 
 
 @pytest.mark.parametrize("quality_retry", [False, True])
-def test_planner_does_not_repair_request_errors(quality_retry):
-    calls = []
-    sink_calls = []
-
+def test_planner_does_not_repair_request_errors(quality_retry, tmp_path):
+    from zerorepo.rtl_impl.module_planner import PlannerTaskInput
+    from zerorepo.rtl_impl.module_planner.utils.compact_planning import request, Issue
+    calls, sink_calls = [], []
     class Artifact(BaseModel):
         value: int
-
     class Agent(BaseStageAgent):
-        stage_name = "test"
-        system_role = "test"
-        output_model = Artifact
-
-        def build_prompt(self, *args):
-            return "extract facts", []
-
-        def validate_quality(self, *args):
-            return ["quality retry required"]
-
+        stage_name = 'stage1_contracts'
+        system_role = 'test'
     class Backend:
         def complete_with_memory(self, **kwargs):
             calls.append(kwargs)
-            if quality_retry and len(calls) == 1:
-                return '{"value":7}'
-            raise LLMRequestError("transport retries exhausted")
-
+            if quality_retry and len(calls) == 1:return '{"value":7}'
+            raise LLMRequestError('transport retries exhausted')
     class Sink:
-        def record_stage_output(self, *args):
-            sink_calls.append(args)
-
-    agent = Agent(PlannerLLMClient(backend=Backend()), artifact_sink=Sink())
+        def record_stage_output(self, *args):sink_calls.append(args)
+    path = tmp_path / 'spec.md';path.write_text('test')
+    task = PlannerTaskInput(task_id='test', spec_md_files=[str(path)])
+    client = PlannerLLMClient(backend=Backend());client.configure_execution(tmp_path / 'out')
+    client.executor.begin_run(task, resume=False)
+    agent = Agent(client, artifact_sink=Sink());agent.compact_task = task
     with pytest.raises(LLMRequestError):
-        agent.run(object(), {})
+        request(agent, Artifact, {'instruction': 'extract facts'}, operation='test',
+                validate=lambda a: [Issue(('value',), 'quality retry required')] if quality_retry else [])
     assert len(calls) == (2 if quality_retry else 1)
     assert not sink_calls

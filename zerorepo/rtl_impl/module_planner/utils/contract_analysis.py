@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from ..schemas.generation_contracts import ObservedAssignment, ObservedFragmentContract
+from ..schemas.observed import ObservedAssignment, ObservedFragmentContract
 from .local_repair import fingerprint
 
 
@@ -17,6 +17,14 @@ def support_interfaces(paths):
             name = re.search(r"\bmodule\s+([A-Za-z_][\w$]*)", code)
             if name:
                 interfaces[name[1]] = [{"name": p.name, "direction": p.direction, "width": p.width} for p in ansi_module_ports(code)]
+    import os
+    descriptor = os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR")
+    if descriptor:
+        import json
+        from zerorepo.experiments.module_context import external_interfaces
+        desc = json.loads(Path(descriptor).read_text())
+        context = json.loads((Path(desc["snapshot"]) / "task_context.json").read_text())
+        interfaces.update({item["module"]: item["ports"] for item in external_interfaces(context)})
     return interfaces
 
 
@@ -35,13 +43,48 @@ def ancestor(node, types):
     return None
 
 
-def parse_contract_ast(parser, source):
-    """Resolve the grammar's missing-increment ambiguity without editing RTL.
+def parse_contract_ast(parser, source, net_select_groups=()):
+    """Resolve known grammar ambiguities without editing candidate RTL.
 
     Parenthesize one element of an expression concatenation, so it cannot be
     parsed as an increment lvalue. An offset map keeps every extracted span in
-    the ORIGINAL bytes. Other syntax errors remain errors.
+    the ORIGINAL bytes. Compiler-proven adjacent net indices use the same
+    mapping. Unresolved parse errors remain explicit extraction failures.
     """
+    original_offsets = None
+    if net_select_groups:
+        # Compiler-proven net array selections trigger a grammar bug in
+        # constant_select1. In the AST view only, q[i][j] becomes q[{i,j}].
+        # Every identifier/index remains visible and spans resolve to q[i][j].
+        # The real source is independently compiled without this transform.
+        masked = re.sub(rb'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
+                        lambda m: b' ' * len(m[0]), source, flags=re.S)
+        replace, insert = {}, {}
+        for group in net_select_groups:
+            ends = []
+            for start in group:
+                depth = 0
+                for pos in range(start, len(masked)):
+                    if masked[pos] == ord('['):depth += 1
+                    elif masked[pos] == ord(']'):
+                        depth -= 1
+                        if depth == 0:ends.append(pos);break
+                else:raise ValueError('Compiler index location could not be resolved')
+            if any(masked[a+1:b].strip() for a,b in zip(ends,group[1:])):
+                raise ValueError('Compiler net indices are not adjacent')
+            insert[group[0]+1] = b'{'
+            insert[ends[-1]] = b'}'
+            for end,start in zip(ends,group[1:]):
+                replace[end],replace[start] = b',',b''
+        normalized, original_offsets = bytearray(), []
+        for pos in range(len(source)+1):
+            extra = insert.get(pos,b'')
+            normalized.extend(extra);original_offsets.extend([pos]*len(extra))
+            if pos < len(source):
+                value = replace.get(pos,source[pos:pos+1])
+                normalized.extend(value);original_offsets.extend([pos]*len(value))
+        original_offsets.append(len(source))
+        source = bytes(normalized)
     tree = parser.parse(source)
     spans = set()
     pending = [tree.root_node]
@@ -70,7 +113,7 @@ def parse_contract_ast(parser, source):
         if element is not None:
             spans.add((element.start_byte, element.end_byte))
     if not spans:
-        return tree, None, 0
+        return tree, original_offsets, len(net_select_groups)
     opens, closes = {}, {}
     for start, end in spans:
         opens[start] = opens.get(start, 0) + 1
@@ -84,7 +127,8 @@ def parse_contract_ast(parser, source):
             normalized.append(source[position])
             offsets.append(position)
     offsets.append(len(source))
-    return parser.parse(bytes(normalized)), offsets, len(spans)
+    if original_offsets is not None:offsets = [original_offsets[p] for p in offsets]
+    return parser.parse(bytes(normalized)), offsets, len(spans) + len(net_select_groups)
 
 
 def base_signal(target):
@@ -117,8 +161,12 @@ def bit_interval(target):
 def overlaps(left, right):
     if base_signal(left) != base_signal(right):
         return False
-    a, b = bit_interval(left), bit_interval(right)
-    return a is None or b is None or max(a[0], b[0]) <= min(a[1], b[1])
+    def dimensions(target):
+        return [bit_interval('x[' + d + ']') for d in re.findall(r'\[([^\]]+)\]', target)]
+    # Array elements at different constant indices are distinct drivers. An
+    # unresolved index/whole array remains conservatively overlapping.
+    return all(a is None or b is None or max(a[0], b[0]) <= min(a[1], b[1])
+               for a,b in zip(dimensions(left), dimensions(right)))
 
 
 def covers(permission, target):
@@ -164,26 +212,31 @@ def has_combinational_cycle(assignments):
     return any(visit(node) for node in graph)
 
 
-def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=None):
+def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=None, net_select_groups=()):
     report = ObservedFragmentContract(code_fingerprint=fingerprint(code))
     prefix = ""
     if not full_module:
         # Interface declarations are evidence for resolving child connections, not
         # declarations contributed by the fragment. Keep a precise line offset.
         frame = module_frame.strip()
+        # Skeleton block markers are planning metadata, not candidate RTL.
+        # Replace them with empty lines to keep the original source offsets.
+        frame = re.sub(r"(?m)^.*<block:[^\n>]+>.*$", "", frame)
+        frame = re.sub(r"(?m)^[ \t]*//[ \t]*STAGE5_SUBTASK_(?:BEGIN|END)[^\n]*$", "", frame)
         prefix = frame.rsplit("endmodule", 1)[0] if frame.startswith("module ") else "module __contract_fragment;"
         prefix = prefix.rstrip() + "\n"
     source = (code if full_module else prefix + code + "\nendmodule\n").encode()
     offset = prefix.count("\n")
     try:
         from zerorepo.rtl_impl.debug_agent.trace_slicer import _get_ts_parser
-        tree, original_offsets, normalized_count = parse_contract_ast(_get_ts_parser(), source)
+        # Compiler locations are relative to the full submitted module.
+        tree, original_offsets, normalized_count = parse_contract_ast(_get_ts_parser(), source, net_select_groups)
     except Exception as exc:
         report.diagnostics.append(f"AST unavailable: {type(exc).__name__}: {exc}")
         return report
     report.analysis_mode = "ast"
     if normalized_count:
-        report.diagnostics.append(f"AST disambiguated {normalized_count} concatenations; original source spans retained")
+        report.diagnostics.append(f"AST disambiguated {normalized_count} constructs; original source spans retained")
     report.complete = not tree.root_node.has_error
     if not report.complete:
         report.diagnostics.append("AST contains ERROR/missing nodes; coverage is incomplete")
@@ -207,6 +260,28 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
             name = next((text(n) for n in descendants(function) if n.type in {"function_identifier", "task_identifier"}), "anonymous")
             return f"function:{name}"
         return "module"
+
+    def declared_names(declaration):
+        if declaration.type == 'for_variable_declaration':
+            return {text(n) for n in declaration.named_children if n.type in {'simple_identifier','escaped_identifier'}}
+        return {text(n.named_children[0]) for n in descendants(declaration)
+                if n.type == 'variable_decl_assignment' and n.named_children}
+
+    def lexical_locals(node):
+        """Only declarations in this scope and its enclosing scopes are visible."""
+        names = set()
+        current = node.parent
+        while current is not None:
+            if current.type in {'seq_block', 'par_block'}:
+                for item in current.named_children:
+                    if item.type == 'block_item_declaration':names |= declared_names(item)
+            elif current.type == 'loop_statement':
+                init = next((c for c in current.named_children if c.type == 'for_initialization'), None)
+                if init is not None:
+                    for decl in descendants(init):
+                        if decl.type == 'for_variable_declaration':names |= declared_names(decl)
+            current = current.parent
+        return names
 
     functions = {text(n) for n in nodes if n.type in {"function_identifier", "task_identifier"}}
     function_locals = {}
@@ -240,9 +315,7 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         if decl.type not in declaration_types or scope(decl) != "module":
             continue
         if ancestor(decl, {"seq_block", "par_block"}) is not None:
-            # Block-local storage needs scope resolution beyond module symbols.
-            report.complete = False
-            report.diagnostics.append(f"Block-local declaration at line {line(decl)}")
+            report.local_symbols.extend(declared_names(decl))
             continue
         raw = text(decl)
         width = next((text(n).strip("[] ") for n in descendants(decl) if n.type == "packed_dimension"), "1")
@@ -261,7 +334,13 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
                 report.declarations[name] = width
                 report.declaration_sites.setdefault(name, []).append(line(decl))
 
-    assignment_types = {"nonblocking_assignment": "<=", "blocking_assignment": "=", "net_assignment": "assign", "operator_assignment": "="}
+    # This grammar also parses ordinary array NBA writes as clocking_drive.
+    # Resolve that alternative using declarations; a real cb.signal drive must
+    # still require clocking-block elaboration, rather than become a DUT driver.
+    clocking_names = {text(c) for n in nodes if n.type == 'clocking_declaration'
+                      for c in n.named_children if c.type == 'clocking_identifier'}
+    assignment_types = {"nonblocking_assignment": "<=", "blocking_assignment": "=", "net_assignment": "assign",
+                        "operator_assignment": "=", "clocking_drive": "<="}
     for node in nodes:
         if node.type not in {"net_decl_assignment", "variable_decl_assignment"} or line(node) <= 0 or scope(node) != "module":
             continue
@@ -269,12 +348,13 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         if len(parts) < 2 or parts[-1].type not in {"expression", "constant_expression"}:
             continue
         name = text(parts[0])
+        local_names = lexical_locals(node)
         if node.type == "variable_decl_assignment":
             report.complete = False
             report.diagnostics.append(f"Variable initialization is not a reset guarantee: {name}")
-        report.assignments.append(ObservedAssignment(targets=[name], reads=sorted(identifiers(parts[-1])),
+        report.assignments.append(ObservedAssignment(targets=[name], reads=sorted(identifiers(parts[-1]) - local_names),
             expression=text(parts[-1]), operator="assign" if node.type == "net_decl_assignment" else "initial",
-            process_id=f"D{node.start_byte}", line=line(node)))
+            process_id=f"D{node.start_byte}", scope=f'block:{line(node)}' if name in local_names else 'module', line=line(node)))
     for node in nodes:
         if node.type not in assignment_types or line(node) <= 0:
             continue
@@ -287,12 +367,20 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
         if len(children) < 2:
             report.complete = False
             continue
-        lhs = next((n for n in children if n.type in {"variable_lvalue", "net_lvalue"}), None)
+        lhs = next((n for n in children if n.type in {"variable_lvalue", "net_lvalue", "clockvar_expression"}), None)
         if lhs is None:
             report.complete = False
             continue
-        leaves = [n for n in descendants(lhs) if n.type in {"variable_lvalue", "net_lvalue"}
-                  and not any(c.type in {"variable_lvalue", "net_lvalue"} for c in n.named_children)]
+        if lhs.type == 'clockvar_expression':
+            clockvar = next((n for n in lhs.named_children if n.type == 'clockvar'), None)
+            if clockvar is None or text(clockvar) in clocking_names:
+                report.complete = False
+                report.diagnostics.append('Clocking-block drive requires elaboration')
+                continue
+            leaves = [lhs]
+        else:
+            leaves = [n for n in descendants(lhs) if n.type in {"variable_lvalue", "net_lvalue"}
+                      and not any(c.type in {"variable_lvalue", "net_lvalue"} for c in n.named_children)]
         targets = [re.sub(r"\s+", "", text(n)) for n in leaves]
         rhs = children[-1]
         conditions, controls = [], set()
@@ -307,6 +395,15 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
                     conditions.append(predicate if is_then else f"!({predicate})")
                     controls |= identifiers(parts[0])
             elif current.type in {"case_statement", "loop_statement"}:
+                if current.type == 'case_statement':
+                    selector = next((n for n in current.named_children if n.type == 'case_expression'), None)
+                    if selector is not None:controls |= identifiers(selector)
+                else:
+                    # Bounds, initialization and step expressions may read
+                    # shared inputs. The loop body is analyzed separately.
+                    for part in current.named_children:
+                        if part.type in {'for_initialization','expression','for_step'}:
+                            controls |= identifiers(part)
                 report.complete = False
                 report.diagnostics.append(f"{current.type} requires behavioral validation at line {line(current)}")
             current = current.parent
@@ -334,19 +431,15 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
                 report.diagnostics.append(f"Function {name} writes shared storage; call-site elaboration required")
                 if len(global_targets) == len(targets):
                     assignment_scope = f"function_global:{name}"
-        block = ancestor(node, {"seq_block", "par_block"})
-        local_names = set()
-        if block is not None and assignment_scope == "module":
-            for declaration in descendants(block):
-                if declaration.type == "variable_decl_assignment":
-                    identifier = next((n for n in declaration.named_children if n.type == "simple_identifier"), None)
-                    if identifier is not None:
-                        local_names.add(text(identifier))
+        local_names = lexical_locals(node)
+        if local_names and assignment_scope == "module":
             if targets and all(base_signal(t) in local_names for t in targets):
-                assignment_scope = f"block:{line(block)}"
+                assignment_scope = f"block:{line(node)}"
             elif local_names:
                 targets = [t for t in targets if base_signal(t) not in local_names]
             report.local_symbols.extend(local_names)
+            reads -= local_names
+            controls -= local_names
         report.assignments.append(ObservedAssignment(targets=targets, reads=sorted(reads),
             control_reads=sorted(controls), conditions=list(reversed(conditions)), expression=text(rhs),
             operator=operator, process_id=process_id, scope=assignment_scope, clock_events=clocks, line=line(node)))
@@ -450,19 +543,20 @@ def analyze_rtl(code, *, module_frame="", full_module=False, child_interfaces=No
             for called in calls:
                 free_reads[name].update(free_reads.get(called, set()))
     for assignment in report.assignments:
-        if assignment.scope == "module":
+        if assignment.scope == "module" or assignment.scope.startswith('block:'):
             expanded = set(assignment.reads)
             for name, reads in free_reads.items():
                 if re.search(rf"\b{re.escape(name)}\s*\(", assignment.expression):
                     expanded.update(reads)
             assignment.reads = sorted(expanded)
-    report.reads = sorted({s for a in report.assignments if a.scope == "module" for s in [*a.reads, *a.control_reads]})
+    report.reads = sorted({s for a in report.assignments if a.scope == "module" or a.scope.startswith('block:')
+                           for s in [*a.reads, *a.control_reads]})
     report.writes = sorted({base_signal(t) for a in report.assignments if a.scope == "module" for t in a.targets})
     report.potential_writes = sorted(set(report.potential_writes))
     report.local_symbols = sorted(set(report.local_symbols))
-    # Inherited ANSI headers (input a, b) need direction/width carry-forward.
-    # Use the repository's boundary normalizer only after a successful AST parse.
-    header = next((n for n in nodes if n.type == "module_ansi_header"), None)
+    # Both ANSI carry-forward and non-ANSI body declarations need the same
+    # boundary normalizer. Require AST evidence for the actual module header.
+    header = next((n for n in nodes if n.type in {"module_ansi_header", "module_nonansi_header"}), None)
     if full_module and header is not None and not header.has_error:
         from zerorepo.rtl_impl.port_contracts import ansi_module_ports
         report.ports = [{"name": p.name, "direction": p.direction, "width": p.width} for p in ansi_module_ports(code)]

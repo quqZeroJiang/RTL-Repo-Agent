@@ -48,6 +48,9 @@ Scope and workflow:
 - Work only inside this task directory. Read spec/ and merged/; edit only .v/.sv files under merged/.
 - Use the zerorepo_rtl_debug MCP tools for planning/KG, waveform, causal trace, status, and validation evidence.
 - Choose the KG, VCD, spec, status, and RTL inspection order that best fits your diagnosis.
+- read_module_semantics may provide fragment_coordination with planned responsibilities and
+  producer-consumer edges. Use focus_signals to select affected fragments and their upstream
+  providers. Confirm the cause with verification evidence and preserve unrelated behavior.
 - Trace with an explicit hierarchy_path when a module has multiple instances. Use step for one-hop
   investigation or cone for bounded upstream exploration; continue using the returned investigation_id.
 - Read get_signal_investigation to recover paths and unresolved frontier. Treat rankings as leads,
@@ -353,7 +356,7 @@ class CodexDebugRunner:
         top_rtl = descriptor.top_rtl
         rtl_code = top_rtl.read_text(encoding="utf-8", errors="replace") if top_rtl.is_file() else ""
         return RepoReActResult(
-            status="pass" if is_pass else ("error" if exit_code != 0 and not validation_trials else "fail"),
+            status="pass" if is_pass else ("error" if scope_violation or (exit_code != 0 and not validation_trials) else "fail"),
             is_pass=bool(is_pass),
             rtl_code=rtl_code,
             steps=self._event_count(stdout),
@@ -478,6 +481,9 @@ class CodexDebugRunner:
             f"mcp_servers.zerorepo_rtl_debug.startup_timeout_sec={descriptor.verifier_timeout + 60}",
             f"mcp_servers.zerorepo_rtl_debug.tool_timeout_sec={descriptor.verifier_timeout + 60}",
         ]
+        for key in ("ZEROREPO_RTL_MODULE_DESCRIPTOR", "TMPDIR"):
+            if os.environ.get("ZEROREPO_RTL_MODULE_DESCRIPTOR") and os.environ.get(key):
+                values.append(f"mcp_servers.zerorepo_rtl_debug.env.{key}={json.dumps(os.environ[key])}")
         arguments: list[str] = []
         for value in values:
             arguments.extend(["--config", value])
@@ -809,6 +815,11 @@ class CodexDebugRunner:
                 violations.append("read-only spec tree changed")
             for path in descriptor.task_root.rglob("*"):
                 relative = path.relative_to(descriptor.task_root)
+                # Some launchers create these empty runtime directories. They
+                # carry no task edits. Contents and symlinks remain violations.
+                if (len(relative.parts) == 1 and relative.name in {'.git', '.codex', '.agents'}
+                        and path.is_dir() and not path.is_symlink() and not any(path.iterdir())):
+                    continue
                 if not relative.parts or relative.parts[0] not in {"spec", "merged"}:
                     violations.append(
                         f"out-of-scope task path: {relative.as_posix()}"

@@ -77,6 +77,8 @@ def _signal_role(sig: str | None, *, module_outputs: Iterable[str] = ()) -> str:
         return "unknown"
     leaf = sig.split(".")[-1]
     base = re.sub(r"\[[^\]]+\]$", "", leaf)
+    if base == "total" and base not in set(module_outputs):
+        return "tb_metric"  # RealBench's aggregate mismatch counter is not an RTL output.
     if (
         base.startswith("errors_")
         or base.startswith("errortime_")

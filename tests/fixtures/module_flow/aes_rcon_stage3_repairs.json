@@ -1,0 +1,1310 @@
+{
+  "source_batch": "20261121T095732Z_e98395af",
+  "cases": [
+    {
+      "run": "run_001",
+      "internal_plan": {
+        "schema_version": "module_internal_plan_v1",
+        "module": "aes_rcon",
+        "responsibilities": [
+          {
+            "id": "R1",
+            "description": "Maintain the 4-bit round counter rcnt. kld synchronously loads rcnt to 0; otherwise rcnt increments every clock cycle, including values above 9.",
+            "module": "aes_rcon",
+            "spec_refs": [
+              "S004",
+              "S005",
+              "S006",
+              "S014",
+              "S017",
+              "S018",
+              "S019"
+            ]
+          },
+          {
+            "id": "R2",
+            "description": "Define an immutable round-constant lookup for valid rcnt indexes 0 through 9: 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36. Only the MSB round-constant byte changes; lower 24 bits are fixed to zero.",
+            "module": "aes_rcon",
+            "spec_refs": [
+              "S006",
+              "S007",
+              "S008",
+              "S010",
+              "S011",
+              "S015",
+              "S019"
+            ]
+          },
+          {
+            "id": "R3",
+            "description": "Register the 32-bit output. kld forces 32'h01000000; otherwise out advances with the next counter value, selecting RC[rcnt_next] for rcnt_next 0..9 or zero when rcnt_next is greater than 9.",
+            "module": "aes_rcon",
+            "spec_refs": [
+              "S014",
+              "S016",
+              "S017",
+              "S018",
+              "S019"
+            ]
+          }
+        ],
+        "storage": [
+          {
+            "name": "rcnt",
+            "module": "aes_rcon",
+            "kind": "register",
+            "clock_events": [
+              "posedge clk"
+            ],
+            "reset_behavior": "synchronous load to 0 when kld=1"
+          },
+          {
+            "name": "rcon_rom",
+            "module": "aes_rcon",
+            "kind": "rom",
+            "clock_events": [],
+            "reset_behavior": "unspecified"
+          },
+          {
+            "name": "out",
+            "module": "aes_rcon",
+            "kind": "register",
+            "clock_events": [
+              "posedge clk"
+            ],
+            "reset_behavior": "synchronous load to 32'h01000000 when kld=1"
+          }
+        ],
+        "helpers": [],
+        "data_flow": [
+          "kld is captured as a synchronous control input at posedge clk.",
+          "rcnt_next = 0 when kld=1 else rcnt + 1.",
+          "rcon_rom is immutable and is indexed by rcnt_next during output generation.",
+          "out_next = 32'h01000000 when kld=1 else {rcon_rom[rcnt_next], 24'h000000} when rcnt_next <= 9 else 32'h00000000.",
+          "Lower 24 bits of valid round-constant outputs are always 0x000000."
+        ],
+        "control_flow": [
+          "Single synchronous always block at posedge clk updates rcnt and out.",
+          "kld has priority: rcnt loads 0 and out loads 32'h01000000.",
+          "When kld is deasserted, rcnt increments and out advances to the round constant corresponding to the new rcnt value; rcnt values greater than 9 force out to zero.",
+          "No asynchronous reset or external reset pin is specified."
+        ],
+        "dependency_usage": {}
+      },
+      "responses": [
+        {
+          "module": "aes_rcon",
+          "file_path": "generate/rtl/aes_rcon.v",
+          "source_refs": {
+            "module_contract_ref": "plan/stage2/module_internal_plan.json",
+            "repo_skeleton_ref": "plan/stage2/module_internal_plan.json",
+            "module_spec_file": "__SPEC__"
+          },
+          "module_frame": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;\nendmodule\n",
+          "structural_blocks": [
+            {
+              "block_id": "aes_rcon_port_decls",
+              "block_label": "module_port_decls",
+              "block_kind": "decl",
+              "purpose": "Declare the top-level ports exactly as required by the fixed module boundary.",
+              "code_shape": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;",
+              "depends_on": [],
+              "placeholder": "<block: module_port_decls>",
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "top-level port interface"
+                ],
+                "owns": [
+                  "module port declarations"
+                ],
+                "declares": [
+                  "input clk",
+                  "input kld",
+                  "output [31:0] out"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Preserve the exact target port order, names, directions, and widths: clk input, kld input, and out as a 32-bit output."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_internal_decls",
+              "block_label": "internal_reg_decls",
+              "block_kind": "decl",
+              "purpose": "Declare the internal sequential state variables rcnt and out.",
+              "code_shape": "reg [3:0] rcnt;\nreg [31:0] out;",
+              "depends_on": [
+                "aes_rcon_port_decls"
+              ],
+              "placeholder": "<block: internal_reg_decls>",
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "rtl state variables rcnt and out"
+                ],
+                "owns": [
+                  "rcnt register declaration",
+                  "out register declaration"
+                ],
+                "declares": [
+                  "reg [3:0] rcnt",
+                  "reg [31:0] out"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Declare a 4-bit rcnt counter register and a 32-bit out register because both are updated in the sequential block."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_rcon_lookup",
+              "block_label": "rcon_lookup",
+              "block_kind": "helper",
+              "purpose": "Provide an immutable combinational lookup of the AES round constant byte for rcnt indexes 0 through 9.",
+              "code_shape": "function [7:0] rcon_byte;\n  input [3:0] idx;\n  begin\n    case (idx)\n      4'd0: rcon_byte = 8'h01;\n      4'd1: rcon_byte = 8'h02;\n      4'd2: rcon_byte = 8'h04;\n      4'd3: rcon_byte = 8'h08;\n      4'd4: rcon_byte = 8'h10;\n      4'd5: rcon_byte = 8'h20;\n      4'd6: rcon_byte = 8'h40;\n      4'd7: rcon_byte = 8'h80;\n      4'd8: rcon_byte = 8'h1b;\n      4'd9: rcon_byte = 8'h36;\n      default: rcon_byte = 8'h00;\n    endcase\n  end\nendfunction",
+              "depends_on": [],
+              "placeholder": "<block: rcon_lookup>",
+              "fragment_contract": {
+                "requires": [
+                  "4-bit index idx"
+                ],
+                "provides": [
+                  "8-bit round constant byte for valid indexes 0 through 9",
+                  "zero for invalid indexes greater than 9"
+                ],
+                "owns": [
+                  "immutable round-constant lookup table",
+                  "combinational rcon_byte function"
+                ],
+                "declares": [
+                  "function [7:0] rcon_byte"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "The lookup is combinational and immutable; it does not require a clocked commit or reset.",
+                  "Valid round constant bytes are 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, and 0x36.",
+                  "An index greater than 9 returns 0x00."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_rcnt_out_seq",
+              "block_label": "rcnt_out_seq",
+              "block_kind": "seq",
+              "purpose": "Sequentially update rcnt and out at each posedge clk with kld priority.",
+              "code_shape": "always @(posedge clk) begin\n  if (kld) begin\n    rcnt <= 4'd0;\n    out <= 32'h01000000;\n  end else begin\n    rcnt <= rcnt + 1'b1;\n    out <= (rcnt + 1'b1 <= 4'd9) ? {rcon_byte(rcnt + 1'b1), 24'h000000} : 32'h00000000;\n  end\nend",
+              "depends_on": [
+                "aes_rcon_internal_decls",
+                "aes_rcon_rcon_lookup"
+              ],
+              "placeholder": "<block: rcnt_out_seq>",
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "kld",
+                  "rcon_byte",
+                  "rcnt",
+                  "out"
+                ],
+                "provides": [
+                  "registered rcnt increment/load behavior",
+                  "registered out generation"
+                ],
+                "owns": [
+                  "rcnt update",
+                  "out update",
+                  "sequential process"
+                ],
+                "declares": [
+                  "always @(posedge clk)"
+                ],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On posedge clk, if kld is high, rcnt loads 0 and out loads 32'h01000000.",
+                  "When kld is low, rcnt increments by 1 and out is selected from rcon_byte(rcnt_next) with lower 24 bits forced to zero when rcnt_next is 0 through 9.",
+                  "When rcnt_next is greater than 9, out is forced to 32'h00000000.",
+                  "Only registered outputs change on the clock edge."
+                ]
+              }
+            }
+          ],
+          "module_behavior": {
+            "control_style": "counter_driven"
+          },
+          "block_behavior_overlays": [
+            {
+              "block_id": "aes_rcon_port_decls",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_internal_decls",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_rcon_lookup",
+              "responsibility_ids": [
+                "R2"
+              ]
+            },
+            {
+              "block_id": "aes_rcon_rcnt_out_seq",
+              "responsibility_ids": [
+                "R1",
+                "R3"
+              ]
+            }
+          ],
+          "state_objects": [],
+          "behavioral_obligations": [],
+          "decision_ledger": {}
+        },
+        {
+          "module": "aes_rcon",
+          "file_path": "generate/rtl/aes_rcon.v",
+          "source_refs": {
+            "module_contract_ref": "plan/stage2/module_internal_plan.json",
+            "repo_skeleton_ref": "plan/stage2/module_internal_plan.json",
+            "module_spec_file": "__SPEC__"
+          },
+          "module_frame": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;\nendmodule\n",
+          "structural_blocks": [
+            {
+              "block_id": "aes_rcon_port_decls",
+              "block_label": "module_port_decls",
+              "block_kind": "decl",
+              "purpose": "Declare the top-level ports exactly as required by the fixed module boundary.",
+              "code_shape": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;",
+              "depends_on": [],
+              "placeholder": "<block: module_port_decls>",
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "clk",
+                  "kld",
+                  "out"
+                ],
+                "owns": [
+                  "clk",
+                  "kld",
+                  "out"
+                ],
+                "declares": [
+                  "clk",
+                  "kld",
+                  "out"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Preserve the exact target port order, names, directions, and widths: clk input, kld input, and out as a 32-bit output."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_internal_decls",
+              "block_label": "internal_reg_decls",
+              "block_kind": "decl",
+              "purpose": "Declare the internal sequential state variables rcnt and out.",
+              "code_shape": "reg [3:0] rcnt;\nreg [31:0] out;",
+              "depends_on": [
+                "aes_rcon_port_decls"
+              ],
+              "placeholder": "<block: internal_reg_decls>",
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "rcnt",
+                  "out"
+                ],
+                "owns": [
+                  "rcnt",
+                  "out"
+                ],
+                "declares": [
+                  "rcnt",
+                  "out"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Declare a 4-bit rcnt counter register and a 32-bit out register because both are updated in the sequential block."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_rcon_lookup",
+              "block_label": "rcon_lookup",
+              "block_kind": "helper",
+              "purpose": "Provide an immutable combinational lookup of the AES round constant byte for rcnt indexes 0 through 9.",
+              "code_shape": "function [7:0] rcon_byte;\n  input [3:0] idx;\n  begin\n    case (idx)\n      4'd0: rcon_byte = 8'h01;\n      4'd1: rcon_byte = 8'h02;\n      4'd2: rcon_byte = 8'h04;\n      4'd3: rcon_byte = 8'h08;\n      4'd4: rcon_byte = 8'h10;\n      4'd5: rcon_byte = 8'h20;\n      4'd6: rcon_byte = 8'h40;\n      4'd7: rcon_byte = 8'h80;\n      4'd8: rcon_byte = 8'h1b;\n      4'd9: rcon_byte = 8'h36;\n      default: rcon_byte = 8'h00;\n    endcase\n  end\nendfunction",
+              "depends_on": [],
+              "placeholder": "<block: rcon_lookup>",
+              "fragment_contract": {
+                "requires": [
+                  "idx"
+                ],
+                "provides": [
+                  "rcon_byte"
+                ],
+                "owns": [
+                  "rcon_byte"
+                ],
+                "declares": [
+                  "rcon_byte"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "The lookup is combinational and immutable; it does not require a clocked commit or reset.",
+                  "Valid round constant bytes are 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, and 0x36.",
+                  "An index greater than 9 returns 0x00."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_rcnt_out_seq",
+              "block_label": "rcnt_out_seq",
+              "block_kind": "seq",
+              "purpose": "Sequentially update rcnt and out at each posedge clk with kld priority.",
+              "code_shape": "always @(posedge clk) begin\n  if (kld) begin\n    rcnt <= 4'd0;\n    out <= 32'h01000000;\n  end else begin\n    rcnt <= rcnt + 1'b1;\n    out <= (rcnt + 1'b1 <= 4'd9) ? {rcon_byte(rcnt + 1'b1), 24'h000000} : 32'h00000000;\n  end\nend",
+              "depends_on": [
+                "aes_rcon_internal_decls",
+                "aes_rcon_rcon_lookup"
+              ],
+              "placeholder": "<block: rcnt_out_seq>",
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "kld",
+                  "rcon_byte"
+                ],
+                "provides": [
+                  "rcnt",
+                  "out"
+                ],
+                "owns": [
+                  "rcnt",
+                  "out"
+                ],
+                "declares": [],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On posedge clk, if kld is high, rcnt loads 0 and out loads 32'h01000000.",
+                  "When kld is low, rcnt increments by 1 and out is selected from rcon_byte(rcnt_next) with lower 24 bits forced to zero when rcnt_next is 0 through 9.",
+                  "When rcnt_next is greater than 9, out is forced to 32'h00000000.",
+                  "Only registered outputs change on the clock edge."
+                ]
+              }
+            }
+          ],
+          "module_behavior": {
+            "control_style": "counter_driven"
+          },
+          "block_behavior_overlays": [
+            {
+              "block_id": "aes_rcon_port_decls",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_internal_decls",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_rcon_lookup",
+              "responsibility_ids": [
+                "R2"
+              ]
+            },
+            {
+              "block_id": "aes_rcon_rcnt_out_seq",
+              "responsibility_ids": [
+                "R1",
+                "R3"
+              ]
+            }
+          ],
+          "state_objects": [],
+          "behavioral_obligations": [],
+          "decision_ledger": {}
+        },
+        {
+          "module": "aes_rcon",
+          "file_path": "generate/rtl/aes_rcon.v",
+          "source_refs": {
+            "module_contract_ref": "plan/stage2/module_internal_plan.json",
+            "repo_skeleton_ref": "plan/stage2/module_internal_plan.json",
+            "module_spec_file": "__SPEC__"
+          },
+          "module_frame": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;\nendmodule\n",
+          "structural_blocks": [
+            {
+              "block_id": "aes_rcon_port_decls",
+              "block_label": "module_port_decls",
+              "block_kind": "decl",
+              "purpose": "Declare the top-level ports exactly as required by the fixed module boundary.",
+              "code_shape": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;",
+              "depends_on": [],
+              "placeholder": "<block: module_port_decls>",
+              "fragment_contract": {
+                "requires": [],
+                "provides": [],
+                "owns": [],
+                "declares": [
+                  "clk",
+                  "kld",
+                  "out"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Preserve the exact top-level port order, names, directions, and widths: clk input, kld input, and out as a 32-bit output."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_internal_decls",
+              "block_label": "internal_reg_decls",
+              "block_kind": "decl",
+              "purpose": "Declare the internal writable state rcnt and out, the combinational RCON byte, and the next counter value.",
+              "code_shape": "reg [3:0] rcnt;\nreg [31:0] out;\nreg [7:0] rcon_byte;\nwire [3:0] rcnt_next;",
+              "depends_on": [
+                "aes_rcon_port_decls"
+              ],
+              "placeholder": "<block: internal_reg_decls>",
+              "fragment_contract": {
+                "requires": [],
+                "provides": [],
+                "owns": [],
+                "declares": [
+                  "rcnt",
+                  "out",
+                  "rcon_byte",
+                  "rcnt_next"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Declare a 4-bit rcnt counter register, a 32-bit out register, an 8-bit combinational rcon_byte, and a 4-bit rcnt_next wire."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_next_counter_comb",
+              "block_label": "rcnt_next_comb",
+              "block_kind": "comb",
+              "purpose": "Compute the next 4-bit counter value from rcnt.",
+              "code_shape": "assign rcnt_next = rcnt + 1'b1;",
+              "depends_on": [
+                "aes_rcon_internal_decls"
+              ],
+              "placeholder": "<block: rcnt_next_comb>",
+              "fragment_contract": {
+                "requires": [
+                  "rcnt"
+                ],
+                "provides": [
+                  "rcnt_next"
+                ],
+                "owns": [
+                  "rcnt_next"
+                ],
+                "declares": [],
+                "clock_events": [],
+                "behavior": [
+                  "Combinational next-counter calculation for the 4-bit rcnt register."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_rcon_lookup",
+              "block_label": "rcon_lookup",
+              "block_kind": "comb",
+              "purpose": "Provide an immutable combinational lookup of the AES round constant byte for rcnt_next indexes 0 through 9.",
+              "code_shape": "always @(*) begin\n  case (rcnt_next)\n    4'd0: rcon_byte = 8'h01;\n    4'd1: rcon_byte = 8'h02;\n    4'd2: rcon_byte = 8'h04;\n    4'd3: rcon_byte = 8'h08;\n    4'd4: rcon_byte = 8'h10;\n    4'd5: rcon_byte = 8'h20;\n    4'd6: rcon_byte = 8'h40;\n    4'd7: rcon_byte = 8'h80;\n    4'd8: rcon_byte = 8'h1b;\n    4'd9: rcon_byte = 8'h36;\n    default: rcon_byte = 8'h00;\n  endcase\nend",
+              "depends_on": [
+                "aes_rcon_internal_decls",
+                "aes_rcon_next_counter_comb"
+              ],
+              "placeholder": "<block: rcon_lookup>",
+              "fragment_contract": {
+                "requires": [
+                  "rcnt_next"
+                ],
+                "provides": [
+                  "rcon_byte"
+                ],
+                "owns": [
+                  "rcon_byte"
+                ],
+                "declares": [],
+                "clock_events": [],
+                "behavior": [
+                  "The lookup is combinational and immutable; it does not require a clocked commit or reset.",
+                  "Valid round constant bytes are 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, and 0x36.",
+                  "An index greater than 9 returns 0x00."
+                ]
+              }
+            },
+            {
+              "block_id": "aes_rcon_rcnt_out_seq",
+              "block_label": "rcnt_out_seq",
+              "block_kind": "seq",
+              "purpose": "Sequentially update rcnt and out at each posedge clk with kld priority.",
+              "code_shape": "always @(posedge clk) begin\n  if (kld) begin\n    rcnt <= 4'd0;\n    out <= 32'h01000000;\n  end else begin\n    rcnt <= rcnt_next;\n    if (rcnt_next <= 4'd9)\n      out <= {rcon_byte, 24'h000000};\n    else\n      out <= 32'h00000000;\n  end\nend",
+              "depends_on": [
+                "aes_rcon_internal_decls",
+                "aes_rcon_next_counter_comb",
+                "aes_rcon_rcon_lookup"
+              ],
+              "placeholder": "<block: rcnt_out_seq>",
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "kld",
+                  "rcnt_next",
+                  "rcon_byte"
+                ],
+                "provides": [
+                  "out"
+                ],
+                "owns": [
+                  "rcnt",
+                  "out"
+                ],
+                "declares": [],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On posedge clk, if kld is high, rcnt loads 0 and out loads 32'h01000000.",
+                  "When kld is low, rcnt increments to rcnt_next and out is selected from rcon_byte with lower 24 bits forced to zero when rcnt_next is 0 through 9.",
+                  "When rcnt_next is greater than 9, out is forced to 32'h00000000.",
+                  "Only registered outputs change on the clock edge."
+                ]
+              }
+            }
+          ],
+          "module_behavior": {
+            "control_style": "counter_driven"
+          },
+          "block_behavior_overlays": [
+            {
+              "block_id": "aes_rcon_port_decls",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_internal_decls",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_next_counter_comb",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "aes_rcon_rcon_lookup",
+              "responsibility_ids": [
+                "R2"
+              ]
+            },
+            {
+              "block_id": "aes_rcon_rcnt_out_seq",
+              "responsibility_ids": [
+                "R1",
+                "R3"
+              ]
+            }
+          ],
+          "state_objects": [],
+          "behavioral_obligations": [],
+          "decision_ledger": {}
+        }
+      ]
+    },
+    {
+      "run": "run_002",
+      "internal_plan": {
+        "schema_version": "module_internal_plan_v1",
+        "module": "aes_rcon",
+        "responsibilities": [
+          {
+            "id": "rcnt_control",
+            "description": "Maintain the 4-bit round counter rcnt. On a rising clock edge when kld is high, rcnt is cleared to 0. When kld is low, rcnt increments every clock cycle and continues to count past 9.",
+            "module": "aes_rcon",
+            "spec_refs": [
+              "S005",
+              "S014",
+              "S017",
+              "S018"
+            ]
+          },
+          {
+            "id": "rcon_lookup",
+            "description": "Decode rcnt to the correct AES RCON byte using an immutable ROM/constant table. Valid rcnt values 0 through 9 map to 01, 02, 04, 08, 10, 20, 40, 80, 1B, 36; rcnt values greater than 9 map to 00.",
+            "module": "aes_rcon",
+            "spec_refs": [
+              "S006",
+              "S008",
+              "S010",
+              "S015",
+              "S019"
+            ]
+          },
+          {
+            "id": "out_registration",
+            "description": "Register the 32-bit round constant output. The MSB comes from the RCON lookup and the lower 24 bits are always 0. kld high loads 0x01000000; rcnt greater than 9 produces 0x00000000.",
+            "module": "aes_rcon",
+            "spec_refs": [
+              "S014",
+              "S015",
+              "S017",
+              "S018",
+              "S019"
+            ]
+          }
+        ],
+        "storage": [
+          {
+            "name": "rcnt",
+            "module": "aes_rcon",
+            "kind": "register",
+            "clock_events": [
+              "posedge clk"
+            ],
+            "reset_behavior": "synchronous clear to 0 when kld is high; no separate reset port"
+          },
+          {
+            "name": "out",
+            "module": "aes_rcon",
+            "kind": "register",
+            "clock_events": [
+              "posedge clk"
+            ],
+            "reset_behavior": "synchronous load to 32'h01000000 when kld is high; otherwise updated from ROM lookup"
+          },
+          {
+            "name": "rcon_rom",
+            "module": "aes_rcon",
+            "kind": "rom",
+            "clock_events": [],
+            "reset_behavior": "immutable lookup table; not reset"
+          }
+        ],
+        "helpers": [],
+        "data_flow": [
+          "kld selects the next rcnt value: 4'd0 when kld is high, otherwise rcnt + 1",
+          "The next rcnt value indexes the immutable rcon_rom table",
+          "rcon_rom supplies the 8-bit RCON byte for valid indices 0 through 9 and 00 otherwise",
+          "Next output data is {rcon_rom_byte, 24'h000000}, keeping the lower 24 bits at zero",
+          "On posedge clk, rcnt and out registers capture their next values"
+        ],
+        "control_flow": [
+          "On every posedge clk, if kld is high, next rcnt is 0 and next out is 32'h01000000",
+          "On every posedge clk, if kld is low, next rcnt is rcnt + 1 and next out is the ROM lookup result for that next rcnt; indices greater than 9 give 32'h00000000",
+          "The ROM lookup is combinational/immutable and requires no clock, reset, or commit sequence"
+        ],
+        "dependency_usage": {}
+      },
+      "responses": [
+        {
+          "module": "aes_rcon",
+          "file_path": "generate/rtl/aes_rcon.v",
+          "source_refs": {
+            "module_contract_ref": "plan/stage2/module_internal_plan.json",
+            "repo_skeleton_ref": "plan/stage2/module_internal_plan.json",
+            "module_spec_file": "__SPEC__"
+          },
+          "module_frame": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;\n\n<block: decl_state>\n<block: next_rcnt_comb>\n<block: rcon_rom>\n<block: rcnt_reg>\n<block: out_reg>\nendmodule\n",
+          "state_objects": [],
+          "behavioral_obligations": [],
+          "structural_blocks": [
+            {
+              "block_id": "decl_state",
+              "block_label": "decl_state",
+              "block_kind": "decl",
+              "purpose": "Declare sequential state registers rcnt and out, and the combinational next_rcnt vector.",
+              "code_shape": "reg [3:0] rcnt;\nreg [31:0] out;\nwire [3:0] next_rcnt;",
+              "placeholder": "<block: decl_state>",
+              "depends_on": [],
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "sequential storage declarations for rcnt and out",
+                  "combinational next_rcnt vector declaration"
+                ],
+                "owns": [
+                  "rcnt declaration",
+                  "out declaration",
+                  "next_rcnt declaration"
+                ],
+                "declares": [
+                  "rcnt [3:0] register",
+                  "out [31:0] register",
+                  "next_rcnt [3:0] wire"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Declares the storage and interconnect needed by the sequential and combinational blocks; no clock behavior or state update occurs here."
+                ]
+              }
+            },
+            {
+              "block_id": "next_rcnt_comb",
+              "block_label": "next_rcnt_comb",
+              "block_kind": "comb",
+              "purpose": "Compute the next round counter value: 0 when kld is high, otherwise rcnt plus one.",
+              "code_shape": "assign next_rcnt = kld ? 4'd0 : rcnt + 1'b1;",
+              "placeholder": "<block: next_rcnt_comb>",
+              "depends_on": [
+                "decl_state"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "rcnt",
+                  "kld"
+                ],
+                "provides": [
+                  "next_rcnt as a 4-bit combinational value"
+                ],
+                "owns": [
+                  "next counter value calculation"
+                ],
+                "declares": [
+                  "continuous assignment to next_rcnt"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "When kld is high, next_rcnt is 4'd0; otherwise next_rcnt is rcnt + 1. This is combinational and does not capture or commit any state."
+                ]
+              }
+            },
+            {
+              "block_id": "rcon_rom",
+              "block_label": "rcon_rom",
+              "block_kind": "comb",
+              "purpose": "Immutable AES RCON byte lookup from a 4-bit index using a constant function table.",
+              "code_shape": "function [7:0] rcon_byte;\n    input [3:0] idx;\n    begin\n        case (idx)\n            4'd0: rcon_byte = 8'h01;\n            4'd1: rcon_byte = 8'h02;\n            4'd2: rcon_byte = 8'h04;\n            4'd3: rcon_byte = 8'h08;\n            4'd4: rcon_byte = 8'h10;\n            4'd5: rcon_byte = 8'h20;\n            4'd6: rcon_byte = 8'h40;\n            4'd7: rcon_byte = 8'h80;\n            4'd8: rcon_byte = 8'h1B;\n            4'd9: rcon_byte = 8'h36;\n            default: rcon_byte = 8'h00;\n        endcase\n    end\nendfunction",
+              "placeholder": "<block: rcon_rom>",
+              "depends_on": [],
+              "fragment_contract": {
+                "requires": [
+                  "4-bit rcnt index provided as function input idx"
+                ],
+                "provides": [
+                  "8-bit RCON byte for valid indices 0 through 9",
+                  "default 8'h00 for invalid indices greater than 9"
+                ],
+                "owns": [
+                  "AES RCON byte constant lookup table"
+                ],
+                "declares": [
+                  "function rcon_byte"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Combinationally decodes the supplied 4-bit index to the corresponding AES round constant byte: 01, 02, 04, 08, 10, 20, 40, 80, 1B, 36 for indices 0 through 9, and 00 for all other indices."
+                ]
+              }
+            },
+            {
+              "block_id": "rcnt_reg",
+              "block_label": "rcnt_reg",
+              "block_kind": "seq",
+              "purpose": "Register the round counter on each posedge clk from next_rcnt.",
+              "code_shape": "always @(posedge clk)\n    rcnt <= next_rcnt;",
+              "placeholder": "<block: rcnt_reg>",
+              "depends_on": [
+                "decl_state",
+                "next_rcnt_comb"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "next_rcnt"
+                ],
+                "provides": [
+                  "registered rcnt update"
+                ],
+                "owns": [
+                  "rcnt sequential state update"
+                ],
+                "declares": [
+                  "sequential process for rcnt"
+                ],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On each posedge clk, rcnt captures the combinational next_rcnt value. When kld is high, next_rcnt is 0, so rcnt is synchronously cleared. When kld is low, rcnt increments by 1."
+                ]
+              }
+            },
+            {
+              "block_id": "out_reg",
+              "block_label": "out_reg",
+              "block_kind": "seq",
+              "purpose": "Register the 32-bit round constant output; kld loads 0x01000000, otherwise output uses next_rcnt RCON byte with lower 24 bits zero.",
+              "code_shape": "always @(posedge clk) begin\n    if (kld)\n        out <= 32'h01000000;\n    else\n        out <= {rcon_byte(next_rcnt), 24'h000000};\nend",
+              "placeholder": "<block: out_reg>",
+              "depends_on": [
+                "decl_state",
+                "next_rcnt_comb",
+                "rcon_rom"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "kld",
+                  "next_rcnt",
+                  "rcon_byte"
+                ],
+                "provides": [
+                  "registered 32-bit round constant output"
+                ],
+                "owns": [
+                  "out next-state logic and output register"
+                ],
+                "declares": [
+                  "sequential process for out"
+                ],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On posedge clk, if kld is high, out loads 32'h01000000. Otherwise out loads {rcon_byte(next_rcnt), 24'h000000}; the lower 24 bits are always zero, and next_rcnt values greater than 9 produce 0x00000000."
+                ]
+              }
+            }
+          ],
+          "module_behavior": {
+            "control_style": "counter_driven"
+          },
+          "block_behavior_overlays": [
+            {
+              "block_id": "decl_state",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "next_rcnt_comb",
+              "responsibility_ids": [
+                "rcnt_control"
+              ]
+            },
+            {
+              "block_id": "rcon_rom",
+              "responsibility_ids": [
+                "rcon_lookup"
+              ]
+            },
+            {
+              "block_id": "rcnt_reg",
+              "responsibility_ids": [
+                "rcnt_control"
+              ]
+            },
+            {
+              "block_id": "out_reg",
+              "responsibility_ids": [
+                "out_registration"
+              ]
+            }
+          ],
+          "decision_ledger": {}
+        },
+        {
+          "module": "aes_rcon",
+          "file_path": "generate/rtl/aes_rcon.v",
+          "source_refs": {
+            "module_contract_ref": "plan/stage2/module_internal_plan.json",
+            "repo_skeleton_ref": "plan/stage2/module_internal_plan.json",
+            "module_spec_file": "__SPEC__"
+          },
+          "module_frame": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;\n\n<block: decl_state>\n<block: next_rcnt_comb>\n<block: rcon_rom>\n<block: rcnt_reg>\n<block: out_reg>\nendmodule\n",
+          "state_objects": [],
+          "behavioral_obligations": [],
+          "structural_blocks": [
+            {
+              "block_id": "decl_state",
+              "block_label": "decl_state",
+              "block_kind": "decl",
+              "purpose": "Declare sequential state registers rcnt and out, and the combinational next_rcnt vector.",
+              "code_shape": "reg [3:0] rcnt;\nreg [31:0] out;\nwire [3:0] next_rcnt;",
+              "placeholder": "<block: decl_state>",
+              "depends_on": [],
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "rcnt",
+                  "out",
+                  "next_rcnt"
+                ],
+                "owns": [
+                  "rcnt",
+                  "out",
+                  "next_rcnt"
+                ],
+                "declares": [
+                  "rcnt",
+                  "out",
+                  "next_rcnt"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Declares the storage and interconnect needed by the sequential and combinational blocks; no clock behavior or state update occurs here."
+                ]
+              }
+            },
+            {
+              "block_id": "next_rcnt_comb",
+              "block_label": "next_rcnt_comb",
+              "block_kind": "comb",
+              "purpose": "Compute the next round counter value: 0 when kld is high, otherwise rcnt plus one.",
+              "code_shape": "assign next_rcnt = kld ? 4'd0 : rcnt + 1'b1;",
+              "placeholder": "<block: next_rcnt_comb>",
+              "depends_on": [
+                "decl_state"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "kld",
+                  "rcnt"
+                ],
+                "provides": [
+                  "next_rcnt"
+                ],
+                "owns": [
+                  "next_rcnt"
+                ],
+                "declares": [],
+                "clock_events": [],
+                "behavior": [
+                  "When kld is high, next_rcnt is 4'd0; otherwise next_rcnt is rcnt + 1. This is combinational and does not capture or commit any state."
+                ]
+              }
+            },
+            {
+              "block_id": "rcon_rom",
+              "block_label": "rcon_rom",
+              "block_kind": "comb",
+              "purpose": "Immutable AES RCON byte lookup from a 4-bit index using a constant function table.",
+              "code_shape": "function [7:0] rcon_byte;\n    input [3:0] idx;\n    begin\n        case (idx)\n            4'd0: rcon_byte = 8'h01;\n            4'd1: rcon_byte = 8'h02;\n            4'd2: rcon_byte = 8'h04;\n            4'd3: rcon_byte = 8'h08;\n            4'd4: rcon_byte = 8'h10;\n            4'd5: rcon_byte = 8'h20;\n            4'd6: rcon_byte = 8'h40;\n            4'd7: rcon_byte = 8'h80;\n            4'd8: rcon_byte = 8'h1B;\n            4'd9: rcon_byte = 8'h36;\n            default: rcon_byte = 8'h00;\n        endcase\n    end\nendfunction",
+              "placeholder": "<block: rcon_rom>",
+              "depends_on": [],
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "rcon_byte"
+                ],
+                "owns": [
+                  "rcon_byte"
+                ],
+                "declares": [
+                  "rcon_byte"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Combinationally decodes the supplied 4-bit index to the corresponding AES round constant byte: 01, 02, 04, 08, 10, 20, 40, 80, 1B, 36 for indices 0 through 9, and 00 for all other indices."
+                ]
+              }
+            },
+            {
+              "block_id": "rcnt_reg",
+              "block_label": "rcnt_reg",
+              "block_kind": "seq",
+              "purpose": "Register the round counter on each posedge clk from next_rcnt.",
+              "code_shape": "always @(posedge clk)\n    rcnt <= next_rcnt;",
+              "placeholder": "<block: rcnt_reg>",
+              "depends_on": [
+                "decl_state",
+                "next_rcnt_comb"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "next_rcnt"
+                ],
+                "provides": [
+                  "rcnt"
+                ],
+                "owns": [
+                  "rcnt"
+                ],
+                "declares": [],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On each posedge clk, rcnt captures the combinational next_rcnt value. When kld is high, next_rcnt is 0, so rcnt is synchronously cleared. When kld is low, rcnt increments by 1."
+                ]
+              }
+            },
+            {
+              "block_id": "out_reg",
+              "block_label": "out_reg",
+              "block_kind": "seq",
+              "purpose": "Register the 32-bit round constant output; kld loads 0x01000000, otherwise output uses next_rcnt RCON byte with lower 24 bits zero.",
+              "code_shape": "always @(posedge clk) begin\n    if (kld)\n        out <= 32'h01000000;\n    else\n        out <= {rcon_byte(next_rcnt), 24'h000000};\nend",
+              "placeholder": "<block: out_reg>",
+              "depends_on": [
+                "decl_state",
+                "next_rcnt_comb",
+                "rcon_rom"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "kld",
+                  "next_rcnt"
+                ],
+                "provides": [
+                  "out"
+                ],
+                "owns": [
+                  "out"
+                ],
+                "declares": [],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On posedge clk, if kld is high, out loads 32'h01000000. Otherwise out loads {rcon_byte(next_rcnt), 24'h000000}; the lower 24 bits are always zero, and next_rcnt values greater than 9 produce 0x00000000."
+                ]
+              }
+            }
+          ],
+          "module_behavior": {
+            "control_style": "counter_driven"
+          },
+          "block_behavior_overlays": [
+            {
+              "block_id": "decl_state",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "next_rcnt_comb",
+              "responsibility_ids": [
+                "rcnt_control"
+              ]
+            },
+            {
+              "block_id": "rcon_rom",
+              "responsibility_ids": [
+                "rcon_lookup"
+              ]
+            },
+            {
+              "block_id": "rcnt_reg",
+              "responsibility_ids": [
+                "rcnt_control"
+              ]
+            },
+            {
+              "block_id": "out_reg",
+              "responsibility_ids": [
+                "out_registration"
+              ]
+            }
+          ],
+          "decision_ledger": {}
+        },
+        {
+          "module": "aes_rcon",
+          "file_path": "generate/rtl/aes_rcon.v",
+          "source_refs": {
+            "module_contract_ref": "plan/stage2/module_internal_plan.json",
+            "repo_skeleton_ref": "plan/stage2/module_internal_plan.json",
+            "module_spec_file": "__SPEC__"
+          },
+          "module_frame": "module aes_rcon(clk, kld, out);\ninput\t\tclk;\ninput\t\tkld;\noutput\t[31:0]\tout;\n\n<block: decl_state>\n<block: next_rcnt_comb>\n<block: rcon_rom>\n<block: rcnt_reg>\n<block: out_reg>\nendmodule\n",
+          "state_objects": [],
+          "behavioral_obligations": [],
+          "structural_blocks": [
+            {
+              "block_id": "decl_state",
+              "block_label": "decl_state",
+              "block_kind": "decl",
+              "purpose": "Declare sequential state registers rcnt and out, and the combinational next_rcnt vector.",
+              "code_shape": "reg [3:0] rcnt;\nreg [31:0] out;\nwire [3:0] next_rcnt;",
+              "placeholder": "<block: decl_state>",
+              "depends_on": [],
+              "fragment_contract": {
+                "requires": [],
+                "provides": [
+                  "rcnt",
+                  "out",
+                  "next_rcnt"
+                ],
+                "owns": [
+                  "rcnt",
+                  "out",
+                  "next_rcnt"
+                ],
+                "declares": [
+                  "rcnt",
+                  "out",
+                  "next_rcnt"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Declares the storage and interconnect needed by the sequential and combinational blocks; no clock behavior or state update occurs here."
+                ]
+              }
+            },
+            {
+              "block_id": "next_rcnt_comb",
+              "block_label": "next_rcnt_comb",
+              "block_kind": "comb",
+              "purpose": "Compute the next round counter value: 0 when kld is high, otherwise rcnt plus one.",
+              "code_shape": "assign next_rcnt = kld ? 4'd0 : rcnt + 1'b1;",
+              "placeholder": "<block: next_rcnt_comb>",
+              "depends_on": [
+                "decl_state"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "kld",
+                  "rcnt"
+                ],
+                "provides": [
+                  "next_rcnt"
+                ],
+                "owns": [],
+                "declares": [],
+                "clock_events": [],
+                "behavior": [
+                  "When kld is high, next_rcnt is 4'd0; otherwise next_rcnt is rcnt + 1. This is combinational and does not capture or commit any state."
+                ]
+              }
+            },
+            {
+              "block_id": "rcon_rom",
+              "block_label": "rcon_rom",
+              "block_kind": "comb",
+              "purpose": "Immutable AES RCON byte lookup from a 4-bit index using a constant function table.",
+              "code_shape": "function [7:0] rcon_byte;\n    input [3:0] idx;\n    begin\n        case (idx)\n            4'd0: rcon_byte = 8'h01;\n            4'd1: rcon_byte = 8'h02;\n            4'd2: rcon_byte = 8'h04;\n            4'd3: rcon_byte = 8'h08;\n            4'd4: rcon_byte = 8'h10;\n            4'd5: rcon_byte = 8'h20;\n            4'd6: rcon_byte = 8'h40;\n            4'd7: rcon_byte = 8'h80;\n            4'd8: rcon_byte = 8'h1B;\n            4'd9: rcon_byte = 8'h36;\n            default: rcon_byte = 8'h00;\n        endcase\n    end\nendfunction",
+              "placeholder": "<block: rcon_rom>",
+              "depends_on": [],
+              "fragment_contract": {
+                "requires": [
+                  "idx"
+                ],
+                "provides": [
+                  "rcon_byte"
+                ],
+                "owns": [
+                  "rcon_byte"
+                ],
+                "declares": [
+                  "rcon_byte"
+                ],
+                "clock_events": [],
+                "behavior": [
+                  "Combinationally decodes the supplied 4-bit index to the corresponding AES round constant byte: 01, 02, 04, 08, 10, 20, 40, 80, 1B, 36 for indices 0 through 9, and 00 for all other indices."
+                ]
+              }
+            },
+            {
+              "block_id": "rcnt_reg",
+              "block_label": "rcnt_reg",
+              "block_kind": "seq",
+              "purpose": "Register the round counter on each posedge clk from next_rcnt.",
+              "code_shape": "always @(posedge clk)\n    rcnt <= next_rcnt;",
+              "placeholder": "<block: rcnt_reg>",
+              "depends_on": [
+                "decl_state",
+                "next_rcnt_comb"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "next_rcnt"
+                ],
+                "provides": [
+                  "rcnt"
+                ],
+                "owns": [
+                  "rcnt"
+                ],
+                "declares": [],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On each posedge clk, rcnt captures the combinational next_rcnt value. When kld is high, next_rcnt is 0, so rcnt is synchronously cleared. When kld is low, rcnt increments by 1."
+                ]
+              }
+            },
+            {
+              "block_id": "out_reg",
+              "block_label": "out_reg",
+              "block_kind": "seq",
+              "purpose": "Register the 32-bit round constant output; kld loads 0x01000000, otherwise output uses next_rcnt RCON byte with lower 24 bits zero.",
+              "code_shape": "always @(posedge clk) begin\n    if (kld)\n        out <= 32'h01000000;\n    else\n        out <= {rcon_byte(next_rcnt), 24'h000000};\nend",
+              "placeholder": "<block: out_reg>",
+              "depends_on": [
+                "decl_state",
+                "next_rcnt_comb",
+                "rcon_rom"
+              ],
+              "fragment_contract": {
+                "requires": [
+                  "clk",
+                  "kld",
+                  "next_rcnt",
+                  "rcon_byte"
+                ],
+                "provides": [
+                  "out"
+                ],
+                "owns": [
+                  "out"
+                ],
+                "declares": [],
+                "clock_events": [
+                  "posedge clk"
+                ],
+                "behavior": [
+                  "On posedge clk, if kld is high, out loads 32'h01000000. Otherwise out loads {rcon_byte(next_rcnt), 24'h000000}; the lower 24 bits are always zero, and next_rcnt values greater than 9 produce 0x00000000."
+                ]
+              }
+            }
+          ],
+          "module_behavior": {
+            "control_style": "counter_driven"
+          },
+          "block_behavior_overlays": [
+            {
+              "block_id": "decl_state",
+              "responsibility_ids": []
+            },
+            {
+              "block_id": "next_rcnt_comb",
+              "responsibility_ids": [
+                "rcnt_control"
+              ]
+            },
+            {
+              "block_id": "rcon_rom",
+              "responsibility_ids": [
+                "rcon_lookup"
+              ]
+            },
+            {
+              "block_id": "rcnt_reg",
+              "responsibility_ids": [
+                "rcnt_control"
+              ]
+            },
+            {
+              "block_id": "out_reg",
+              "responsibility_ids": [
+                "out_registration"
+              ]
+            }
+          ],
+          "decision_ledger": {}
+        }
+      ]
+    }
+  ]
+}

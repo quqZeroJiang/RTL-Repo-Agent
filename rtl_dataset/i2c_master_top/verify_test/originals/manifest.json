@@ -1,0 +1,80 @@
+{
+  "baseline_kind": "official_adapted",
+  "patch_version": "official-tb-restore-v2",
+  "modifications": [
+    "Fix missing parentheses, malformed replication, and duplicate task argument declarations.",
+    "Replace the two conflicting Wishbone ACK drivers with an address-selected ACK mux; leave all 61 bus accesses unchanged.",
+    "Retain resolved open-drain nets, pullups, force/release stretch, 600ns path delays and the four-byte slave array.",
+    "Record the original five functional comparisons without advancing simulation time.",
+    "Mirror the six existing slave specify checks procedurally because Icarus ignores timing checks. Preserve original event order, including the STA-to-STO order of the rule commented as tbuf."
+  ],
+  "sources": {
+    "tst_bench_top.v": {
+      "path": "Src/i2c/bench/verilog/tst_bench_top.v",
+      "sha256": "771a278732d864972e6837212261a67d4e964ba417817f194d0d1da35af6b8b7"
+    },
+    "wb_master_model.v": {
+      "path": "Src/i2c/bench/verilog/wb_master_model.v",
+      "sha256": "7d4531f80b97964673dce5538c0c4c052ab963aad17922a18ed508cd90dd142c"
+    },
+    "i2c_slave_model.v": {
+      "path": "Src/i2c/bench/verilog/i2c_slave_model.v",
+      "sha256": "ecb7ec50a2c0877aaf80ea48f7f5d0b9aee7ddcf5d54d21709e231556be1ba46"
+    },
+    "timescale.v": {
+      "path": "Src/i2c/rtl/verilog/timescale.v",
+      "sha256": "51d0bd23e68fff1dc81b7e51aed20d46b743807bbadc1265bdbd34c1f1465c8f"
+    }
+  },
+  "calibration": {
+    "classification": "official_baseline_conflict",
+    "status": "function_fail",
+    "failures": [
+      {
+        "check_index": 2,
+        "case_id": 1,
+        "check_id": "official_stop_setup",
+        "signal": "serial_timing",
+        "time_tick": 600000,
+        "actual": "0000000000000000",
+        "expected": "00000000003d0900",
+        "mask": "ffffffffffffffff",
+        "tolerance": 0,
+        "comparison": "minimum_interval_ps"
+      },
+      {
+        "check_index": 2,
+        "case_id": 1,
+        "check_id": "official_start_setup",
+        "signal": "serial_timing",
+        "time_tick": 745876000,
+        "actual": "00000000003085e0",
+        "expected": "000000000047b760",
+        "mask": "ffffffffffffffff",
+        "tolerance": 0,
+        "comparison": "minimum_interval_ps"
+      },
+      {
+        "check_index": 4,
+        "case_id": 1,
+        "check_id": "official_start_setup",
+        "signal": "serial_timing",
+        "time_tick": 1264036000,
+        "actual": "00000000003085e0",
+        "expected": "000000000047b760",
+        "mask": "ffffffffffffffff",
+        "tolerance": 0,
+        "comparison": "minimum_interval_ps"
+      }
+    ]
+  },
+  "resources": {
+    "CALIBRATION.json": "098a119597170955c5a1d207a01d78c4970be3ef5163832f5b7f76b39e9f9efc",
+    "i2c_master_testbench.sv": "5996d837bede62ba720da718634349464f0f6d127357c46ce4cadb98d134da20",
+    "originals/adaptation.patch": "c8c5bf7d710bd330001d10ade968f1ddae90f1b7a49db2321fa09d9a9bf9f064",
+    "originals/i2c_slave_model.v": "ecb7ec50a2c0877aaf80ea48f7f5d0b9aee7ddcf5d54d21709e231556be1ba46",
+    "originals/timescale.v": "51d0bd23e68fff1dc81b7e51aed20d46b743807bbadc1265bdbd34c1f1465c8f",
+    "originals/tst_bench_top.v": "771a278732d864972e6837212261a67d4e964ba417817f194d0d1da35af6b8b7",
+    "originals/wb_master_model.v": "7d4531f80b97964673dce5538c0c4c052ab963aad17922a18ed508cd90dd142c"
+  }
+}

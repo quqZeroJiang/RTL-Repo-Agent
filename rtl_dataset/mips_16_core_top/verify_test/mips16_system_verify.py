@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Original MIPS16 programs adapted to architecture-independent PC observations.
+"""MIPS16 program results and five-stage execution timing through top-level PC.
 
-The DUT owns all processor logic and memories. Program images are file inputs;
-no DUT hierarchy is accessed and no missing RTL is supplied. Stalls may differ.
+Compare PC on every clock against an independent instruction-level pipeline
+schedule. Do not access DUT internal ports, instances, arrays or register buses.
+The DUT loads program.hex as its memory initialization input. No RTL is supplied.
 Default: original test1/test2 images plus software checks of their results.
 The previous supplemental suite is available explicitly with --suite extended.
 Exit codes: 0 pass, 1 DUT failure, 2 tool/configuration/incomplete error.
@@ -23,7 +24,8 @@ import tempfile
 import time
 
 HERE=Path(__file__).resolve().parent
-VERSION="mips16-original-programs-v2"
+VERSION="mips16-five-stage-external-timing-v4"
+PROVENANCE=json.loads((HERE/"originals/manifest.json").read_text())
 EXTENSIONS={".v",".sv",".vh",".svh",".inc"}
 EXTENDED_CASES={1:"reset_and_zero_register",2:"arithmetic",3:"logic",4:"full_width_shifts",
        5:"memory_and_address_alias",6:"raw_dependencies",7:"branch_delay_and_loops",
@@ -123,6 +125,56 @@ def interpret(words: list[int], steps: int) -> tuple[list[int],list[int]]:
         pc=(pc+1)&255 if pending is None else pending
         pending=next_target;trace.append(pc)
     return trace,regs
+
+
+def pipeline_schedule(words: list[int], transitions: int, memory: dict[int, int]) -> list[int]:
+    """Five overlapping instruction ages, register-file reads and no bypass.
+
+    Tokens carry instruction semantics, not RTL control encodings/bus layouts.
+    All edge decisions read the old state; write-back becomes visible to decode
+    on the next edge. Storage survives a reset between epochs via ``memory``.
+    """
+    regs=[0]*8;pc=0;decoded=0;execute=None;access=None;writeback=None
+    schedule=[];changed=0
+    while changed<transitions:
+        if len(schedule)>=33*transitions:
+            raise ValueError("pipeline reference made no forward progress")
+        op=decoded>>12;rd=(decoded>>9)&7;src1=(decoded>>6)&7
+        src2=0 if op in (0,9,10,12) else rd if op==11 else (decoded>>3)&7
+        destinations={token["tag"] for token in (execute,access,writeback) if token}
+        stalled=any(source and source in destinations for source in (src1,src2))
+        a=regs[src1];b=regs[(decoded>>3)&7];imm=sext6(decoded)
+        issued=None
+        if not stalled:
+            issued=dict(tag=rd,write=1<=op<=10,result=0,load=op==10,
+                        store=op==11,address=(a+imm)&255,data=regs[rd])
+            if 1<=op<=9:issued["result"]=alu(op,a,imm if op==9 else b)
+        next_writeback=dict(access) if access else None
+        if next_writeback and next_writeback["load"]:
+            next_writeback["result"]=memory.get(next_writeback["address"],0)
+        next_pc=pc if stalled else (pc+(imm if op==12 and rd==0 and a==0 else 1))&255
+        next_decoded=decoded if stalled else words[pc]
+        if writeback and writeback["write"] and writeback["tag"]:
+            regs[writeback["tag"]]=writeback["result"]
+        if access and access["store"]:memory[access["address"]]=access["data"]
+        writeback,access,execute=next_writeback,execute,issued
+        decoded=next_decoded
+        changed+=next_pc!=pc;pc=next_pc;schedule.append(pc)
+    return schedule
+
+
+def cycle_epochs(program: dict) -> list[list[int]]:
+    memory={};epochs=[]
+    lengths=([program["reset_at"]] if program["reset_at"] else [])+[len(program["trace"])]
+    for length in lengths:
+        schedule=pipeline_schedule(program["words"],length-1,memory)
+        path=[0]
+        for pc in schedule:
+            if pc!=path[-1]:path.append(pc)
+        if path!=program["trace"][:length]:
+            raise ValueError(f"pipeline schedule disagrees with ISA trace: {program['name']}")
+        epochs.append(schedule)
+    return epochs
 
 
 class Program:
@@ -245,10 +297,10 @@ def generate_extended(seed: int=1,selected_case: int=0) -> list[dict]:
 def generate(seed: int=1, selected_case: int=0, suite: str="original") -> list[dict]:
     """Original program images plus architectural result checks in software.
 
-    The original TB's ROM/register paths are not part of the DUT contract.
     Unmodified images preserve both original tests. Separate derivatives append
     checking instructions to inspect results through branch outcomes on pc.
-    No register, memory, pipeline-stage or other DUT internal path is accessed.
+    Cycle-by-cycle PC checks cover dependency and branch timing without requiring
+    a particular module partition, instance name or internal interface.
     """
     if suite == "extended":
         return generate_extended(seed, selected_case)
@@ -326,33 +378,37 @@ def parse_simulation(stdout: str, program: dict) -> dict:
     expected=[(program["case_id"],i,n-1) for i,n in enumerate(lengths,1)]
     summary=json.loads(summaries[-1]) if summaries else {};status="incomplete"
     transitions=sum(n-1 for n in lengths);cycles=summary.get("cycles",-1)
+    expected_cycles=sum(map(len,program.get("cycle_epochs") or cycle_epochs(program)))
     if failures or summary.get("failures",0):status="function_fail"
     elif (len(summaries)==1 and records==expected and summary.get("failures")==0 and
           summary.get("transitions_done")==transitions and summary.get("epochs")==len(lengths) and
-          summary.get("reset_checks")==4*len(lengths) and transitions<=cycles<=33*transitions and
-          summary.get("checks")==4*len(lengths)+transitions+cycles and
+          summary.get("reset_checks")==4*len(lengths) and cycles==expected_cycles and
+          summary.get("pipeline_cycles")==cycles and
+          summary.get("pipeline_checks")==cycles and
+          summary.get("checks")==4*len(lengths)+2*cycles and
           "MIPS16_TEST_PASS" in stdout.splitlines() and "MIPS16_INPUT_ERROR" not in stdout):status="pass"
     for f in failures:
         i=f.get("trace_index",0)
         f.update(program_name=program["name"],program_group=program["group"])
         if i>0:f["previous_expected_pc"]=program["trace"][i-1]
     return dict(status=status,checks_executed=summary.get("checks",0),cycles=max(0,cycles),
+        pipeline_checks=summary.get("pipeline_checks",0),pipeline_cycles=summary.get("pipeline_cycles",0),
         failures=failures,first_failure=failures[0] if failures else None,transitions_completed=summary.get("transitions_done",0))
 
 
 def build_trace_report(result: dict) -> dict:
     f=result.get("first_failure");first=None
     if f:
-        first=dict(time=f["time_tick"],t=f["time_tick"],signal="pc",check_id=f["check_id"],
+        first=dict(time=f["time_tick"],t=f["time_tick"],signal=f["signal"],check_id=f["check_id"],
             case_id=f["case_id"],epoch=f["epoch"],trace_index=f["trace_index"],
-            dut_value=int(f["actual"],16),ref_value=int(f["expected"],16),mask=255,
+            dut_value=int(f["actual"],16),ref_value=int(f["expected"],16),mask=int(f["mask"],16),
             dut_value_hex=f["actual"],ref_value_hex=f["expected"],
-            dut_path="tb.observed_value_dut[31:0]",ref_path="tb.observed_value_ref[31:0]",sampling_mode="scoreboard")
+            dut_path="tb.observed_value_dut[63:0]",ref_path="tb.observed_value_ref[63:0]",sampling_mode="scoreboard")
     return dict(status="ok" if first else "no_failure" if result["status"]=="pass" else "unavailable",
         runtime_top_module="mips_16_core_top",dut_instance="dut",time_unit="1ps",first_divergence=first,
         waveform=result["waveform"],observation_scope="tb",design_scope="tb.dut",
-        sampling_event="external PC transitions; repeated PC values are permitted stalls",
-        hint="Inspect this program's program.hex, program.json and trace.mem; no fixed DUT hierarchy is required.")
+        sampling_event="top-level PC at every rising edge and between edges",
+        hint="Inspect program.hex, program.json, trace.mem and cycle_trace.mem; no DUT hierarchy is prescribed.")
 
 
 def verify(args: argparse.Namespace) -> dict:
@@ -363,15 +419,23 @@ def verify(args: argparse.Namespace) -> dict:
     sources=[p for p in files if p.suffix.lower() in {".v",".sv"}]
     suite=getattr(args,"suite","original")
     programs=generate(args.seed,args.case,suite)
-    result=dict(status="tool_error",scope="functional",check_id="mips16_system",version_id=VERSION,
+    result=dict(status="tool_error",scope="external_pc_cycle_timing_and_functional",check_id="mips16_system",version_id=VERSION,
         runtime_top_module="mips_16_core_top",seed=args.seed,selected_case=args.case,suite=suite,source_dir=str(root),
         output_dir=str(output),tree_sha256=digest_files(files,root),checks_executed=0,failures=[],first_failure=None,
-        reference_rtl_auto_added=False,formal_check_run=False,programs_expected=len(programs),programs_completed=0,
+        reference_rtl_auto_added=False,formal_check_run=False,pipeline_checks=0,pipeline_cycles=0,
+        baseline_kind="mips16_external_adapter",patch_version=PROVENANCE["patch_version"],
+        official_resource_hashes=PROVENANCE["sources"],simulator_versions={},
+        original_tb_equivalent=False,
+        programs_expected=len(programs),programs_completed=0,
         expected_cases=sorted({p["group"] for p in programs}),completed_cases=[],program_results=[],
         spec_sha256=hashlib.sha256((HERE.parent/"mips16_system.md").read_bytes()).hexdigest(),
         testset_sha256=digest_files([HERE/"mips16_system_verify.py",HERE/"mips16_testbench.sv"],HERE))
     try:
+        for relative,expected in PROVENANCE["resources"].items():
+            if hashlib.sha256((HERE/relative).read_bytes()).hexdigest()!=expected:
+                raise ValueError(f"Verification resource differs from manifest: {relative}")
         if not sources:raise ValueError("source directory contains no .v or .sv files")
+        for program in programs:program["cycle_epochs"]=cycle_epochs(program)
         dut=output/"dut";staged=[]
         for source in files:
             target=dut/source.relative_to(root);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
@@ -380,6 +444,9 @@ def verify(args: argparse.Namespace) -> dict:
         write_json(output/"programs.json",programs)
         executable=shutil.which(args.verilator)
         if executable is None:raise FileNotFoundError(f"Verilator not found: {args.verilator}")
+        version=run_command([executable,"--version"],output,10)
+        if version["exit_code"] or version["timed_out"]:raise ValueError("Cannot query Verilator version")
+        result["simulator_versions"]["verilator"]=(version["stdout"]+version["stderr"]).strip().splitlines()[0]
         includes=sorted({dut,*(p.parent for p in dut.rglob("*") if p.is_file())})
         command=[executable,"--binary","--timing","--trace","--assert","--top-module","tb",
             "--Mdir",str(output/"obj_dir"),"-o","mips16_sim","-j",str(args.jobs),"-CFLAGS","-O0","-Wno-fatal"]
@@ -396,19 +463,23 @@ def verify(args: argparse.Namespace) -> dict:
                 (run/"program.hex").write_text("\n".join(f"{w:04x}" for w in program["words"])+"\n")
                 (run/"program.asm").write_text(disassemble(program["words"]))
                 (run/"trace.mem").write_text("\n".join(map(str,program["trace"]))+"\n")
+                (run/"cycle_trace.mem").write_text("".join(
+                    str(len(epoch))+"\n"+"\n".join(map(str,epoch))+"\n" for epoch in program["cycle_epochs"]))
                 write_json(run/"program.json",program)
                 (output/"wave.vcd").unlink(missing_ok=True)
                 budget=deadline-time.monotonic()
                 if budget<=0:result.update(status="simulation_timeout",error="program suite exceeded timeout");break
-                command=[str(output/"obj_dir/mips16_sim"),f"+TRACE={run/'trace.mem'}",f"+COUNT={len(program['trace'])}",
+                command=[str(output/"obj_dir/mips16_sim"),f"+TRACE={run/'cycle_trace.mem'}",f"+COUNT={len(program['trace'])}",
                     f"+CASE={program['case_id']}",f"+RESET_AT={program['reset_at']}"]
                 sim=run_command(command,run,budget);save_command(run,"sim",sim)
                 combined.append(dict(program=program["name"],**sim))
                 verdict=parse_simulation(sim["stdout"],program)
                 result["checks_executed"]+=verdict["checks_executed"]
+                result["pipeline_checks"]+=verdict["pipeline_checks"]
+                result["pipeline_cycles"]+=verdict["pipeline_cycles"]
                 result["program_results"].append(dict(program=program["name"],group=program["group"],case_id=program["case_id"],
                     output_dir=str(run),status=verdict["status"],checks=verdict["checks_executed"]))
-                for name in ["wave.vcd","program.hex","program.asm","program.json","trace.mem"]:
+                for name in ["wave.vcd","program.hex","program.asm","program.json","trace.mem","cycle_trace.mem"]:
                     if (run/name).is_file():shutil.copy2(run/name,output/name)
                 result["diagnostic_excerpt"]=sim["stdout"][-6000:]
                 if sim["timed_out"]:result.update(status="simulation_timeout",error="program suite exceeded timeout");break
@@ -422,7 +493,7 @@ def verify(args: argparse.Namespace) -> dict:
     except (OSError,ValueError) as exc:result.update(status="tool_error",error=str(exc))
     result["waveform"]=wave_info(output/"wave.vcd")
     result["artifacts"]={name:str(output/name) for name in ["result.json","trace_report.json","compile.log","sim.log",
-        "source_manifest.json","programs.json","program.hex","program.asm","program.json","trace.mem","sim_output.json"]
+        "source_manifest.json","programs.json","program.hex","program.asm","program.json","trace.mem","cycle_trace.mem","sim_output.json"]
         if name in {"result.json","trace_report.json"} or (output/name).is_file()}
     write_json(output/"trace_report.json",build_trace_report(result));write_json(output/"result.json",result)
     return result
@@ -438,7 +509,7 @@ def verify_system(generated_dir: str) -> tuple[bool, str]:
     if not root.is_dir() or work == root or root in work.parents:
         return False, "MIPS16 verification error: use an existing RTL directory and a separate reviewer working directory."
     published = ("wave.vcd", "tb.sv", "result.json", "trace_report.json", "source_manifest.json", "programs.json",
-                 "program.hex", "program.asm", "program.json", "trace.mem", "compile.log", "sim.log", "compile_output.json", "sim_output.json")
+                 "program.hex", "program.asm", "program.json", "trace.mem", "cycle_trace.mem", "compile.log", "sim.log", "compile_output.json", "sim_output.json")
     for name in published:
         (work / name).unlink(missing_ok=True)
     runs = work / "mips16_runs"

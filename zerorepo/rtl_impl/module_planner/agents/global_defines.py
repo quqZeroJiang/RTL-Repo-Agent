@@ -32,6 +32,15 @@ _MACRO_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _MACRO_REFERENCE_RE = re.compile(r"`?([A-Za-z_][A-Za-z0-9_$]*)")
 
 
+def ensure_header_prefix(code: str, headers: Iterable[str]) -> str:
+    """Place required public headers before any port/parameter macro use."""
+    headers = list(dict.fromkeys(headers))
+    for name in headers:
+        code = re.sub(r'(?m)^[ \t]*`include[ \t]+"' + re.escape(name) +
+                      r'"[ \t]*(?://[^\n]*)?(?:\n|$)', '', code)
+    return ''.join(f'`include "{name}"\n' for name in headers) + code
+
+
 def is_define_only_module(module_name: str, repo_skeleton: Any | None = None) -> bool:
     if module_name.endswith("_defines") or module_name in {"defines", "sd_defines"}:
         return True

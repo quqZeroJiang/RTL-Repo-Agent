@@ -12,11 +12,13 @@ The system operates in rotation mode with 17-bit coordinates and 17-bit
 radian angles. It accepts one new sample at every rising edge of `clk` when
 reset is inactive. The interface has fixed sample-to-output timing.
 
-The following sections describe the complete rotation, signed-shift and
-streaming functions. They do not prescribe a module hierarchy, internal
-interfaces, state names or a physical partition of the arithmetic.
+The selected configuration is pipelined rotation with radian-format angles
+(`PIPELINE`, `ROTATE`, `RADIAN_16`). The coordinate and angle width settings
+are both 16 plus a sign bit. The configured iteration setting is 16 and the
+angle-index width setting is 4; the active rotation sequence is the fifteen
+updates at indices 0 through 14 described below.
 
-### 1.1 Top-Level Interface
+## 2. Top-Level Interface
 
 ```verilog
 module cordic (
@@ -42,10 +44,10 @@ module cordic (
 | `y_o` | Output | 17 | Final signed y-coordinate |
 | `theta_o` | Output | 17 | Final signed residual angle |
 
-### 1.2 Operational Overview
+## 3. Operation Flow
 
 1. Capture the input vector and angle at a rising clock edge.
-2. Apply the micro-rotation recurrence in Section 3 for indices 0 through 14.
+2. Apply the micro-rotation recurrence in Section 4.2 for indices 0 through 14.
 3. Preserve the signed 17-bit arithmetic and truncation at each update.
 4. Publish the final coordinates and residual angle at the edge specified in
    Section 5, preserving the order of consecutive input samples.
@@ -53,7 +55,9 @@ module cordic (
 Every non-reset input edge represents a sample, including repeated or zero
 inputs. There is no sample-enable, start, ready or valid handshake.
 
-## 2. Fixed-Point Representation
+## 4. Functional Requirements
+
+### 4.1 Fixed-Point Representation
 
 All coordinate and angle values are signed 17-bit two's-complement integers
 with 15 fractional bits. A raw signed value V represents the real quantity
@@ -63,7 +67,7 @@ are fractional. The represented range is -2 through `2 - 1/32768`.
 Angles use radians. The raw value 25735 approximates pi/4, and a raw value
 near 51472 approximates pi/2. Coordinates use the same binary scaling.
 
-### 2.1 Finite-Width Arithmetic
+#### Finite-Width Arithmetic
 
 Each micro-rotation produces 17-bit x, y and angle values. Keep the low 17
 bits of each addition or subtraction and interpret them as two's complement
@@ -78,17 +82,18 @@ Intermediate calculations may be wider internally, but each recurrence
 update has the finite-width behavior above. Output ports carry the raw
 17-bit results without rounding or rescaling.
 
-### 2.2 Signed Right Shift
+#### Signed Right Shift
 
 For micro-rotation index i, shifting a coordinate D means an arithmetic
 right shift by i positions. Vacated most-significant positions receive the
 original sign bit. This is division by `2^i` rounded toward negative infinity.
 
-A shift by zero returns D. For example, -1 shifted by any supported amount
+Initialize the shifted value to D and repeat a one-bit right shift i times,
+reinserting the original sign bit on every step. A shift by zero returns D. For example, -1 shifted by any supported amount
 remains -1; -3 shifted right by one becomes -2. The shift is a pure
 combinational arithmetic function with no independent state or reset.
 
-## 3. CORDIC Micro-Rotation
+### 4.2 CORDIC Micro-Rotation
 
 For each sample, initialize the functional quantities:
 
@@ -120,10 +125,11 @@ The micro-rotation direction therefore depends on the sign of the residual
 angle. It does not depend on the sign of the y-coordinate. The final values
 are `x_o = X[15]`, `y_o = Y[15]` and `theta_o = Z[15]`.
 
-X, Y, Z, SX and SY are mathematical notation for the recurrence; they do
-not require specific RTL signals, arrays, storage boundaries or child modules.
+Each micro-rotation registers its updated coordinates and residual angle on
+a rising edge. The next micro-rotation uses those registered values on the
+following edge. X, Y, Z, SX and SY denote arithmetic quantities.
 
-### 3.1 Arctangent Constants
+#### Arctangent Constants
 
 Use the following raw 17-bit radian constants without recomputing or rounding
 them to different values:
@@ -148,7 +154,7 @@ them to different values:
 
 The defined rotation sequence contains exactly these fifteen updates.
 
-## 4. Gain and Trigonometric Use
+### 4.3 Gain and Trigonometric Use
 
 Successive CORDIC updates introduce a gain approaching 1.647. The coordinate
 outputs retain that gain; there is no automatic gain-compensation operation.
@@ -172,10 +178,10 @@ integer operations.
 The trigonometric use is a first-quadrant core. Full-circle quadrant reduction
 and output sign correction belong to the surrounding application. Signed
 coordinates and angles, including values outside the first-quadrant use,
-still follow the recurrence and wrap rules in Sections 2 and 3; they do not
+still follow the recurrence and wrap rules in Sections 4.1 and 4.2; they do not
 request an additional quadrant-correction operation.
 
-## 5. Streaming Timing and Reset
+## 5. Timing and Reset
 
 ### 5.1 Sample Alignment and Throughput
 
@@ -190,8 +196,8 @@ corresponding captured x, y and angle values rather than later input changes.
 All three output fields belong to the same sample and remain stable between
 rising clock edges.
 
-These are externally observable timing requirements; the arithmetic may be
-grouped and stored internally in any way that preserves them.
+Each registered micro-rotation advances on every rising edge outside reset.
+The signed shifts are combinational and do not add an independent clock step.
 
 ### 5.2 Reset and Restart
 

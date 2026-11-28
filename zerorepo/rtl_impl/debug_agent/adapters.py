@@ -83,6 +83,7 @@ def build_debug_contract_json(
     module_name: str,
     stage1_contracts: Any,
     spec_text: str,
+    fragment_coordination: dict | None = None,
 ) -> str:
     interface = _find_by_module(_get(stage1_contracts, "interface_contracts", []) or [], module_name)
     timing = _find_by_module(_get(stage1_contracts, "timing_contracts", []) or [], module_name)
@@ -114,6 +115,7 @@ def build_debug_contract_json(
     )
 
     payload = {
+        **({"fragment_coordination": fragment_coordination} if fragment_coordination else {}),
         "module_name": module_name,
         "io": ports,
         "clocking": {**normalized_clocking, "timing_contract": raw_timing},

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run the adapted original I2C testbench on complete generated RTL.
 
-No reference DUT, missing-module substitution, or formal verification is used.
-The task is self-contained: this Python file, its SV testbench, and its spec.
+Official event scheduling is preserved with Icarus/vvp. No reference DUT,
+missing-module substitution, or formal verification is used.
+Official resources and the explicit adaptation patch are in originals/.
 """
 from __future__ import annotations
 import argparse
@@ -24,10 +25,33 @@ TASK = "i2c_master"
 SPEC = "i2c_master_system.md"
 TB = "i2c_master_testbench.sv"
 EXPECTED_CHECKS = 5
-VERSION = "i2c_master-original-tb-v1"
+VERSION = "i2c_master-official-icarus-v2"
 CASES = {1: "original_repository_testbench"}
 EXTENSIONS = {".v", ".sv", ".vh", ".svh", ".inc"}
-PROVENANCE = {'original_tb': 'Src/i2c/bench/verilog/tst_bench_top.v', 'sha256': '771a278732d864972e6837212261a67d4e964ba417817f194d0d1da35af6b8b7', 'modifications': 'See system_tasks/TESTBENCH_PROVENANCE.md; original public stimulus and output checks retained.'}
+PROVENANCE = json.loads((HERE / "originals/manifest.json").read_text())
+TIMING_RULES = {"official_scl_low", "official_scl_high", "official_start_setup",
+                "official_start_hold", "official_stop_setup", "official_tbuf_sta_to_sto"} if PREFIX == "I2C" else set()
+
+
+def check_resources():
+    for relative, expected in PROVENANCE["resources"].items():
+        if hashlib.sha256((HERE / relative).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Verification resource differs from manifest: {relative}")
+
+
+def default_tool(name):
+    explicit = os.environ.get(name.upper())
+    if explicit:
+        return explicit
+    installed = shutil.which(name)
+    if installed:
+        return installed
+    for environment in ["codex", "chipverilog-ae", "realbench"]:
+        path = Path.home() / "miniconda3/envs" / environment / "bin" / name
+        if path.is_file():
+            return str(path)
+    return name
+
 
 
 def write_json(path: Path, value) -> None:
@@ -40,11 +64,6 @@ def digest_files(paths, base):
         digest.update(str(path.relative_to(base)).encode() + b"\0" + path.read_bytes())
     return digest.hexdigest()
 
-
-def default_verilator():
-    installed = shutil.which("verilator")
-    conda = Path.home() / "miniconda3/envs/realbench/bin/verilator"
-    return installed or (str(conda) if conda.is_file() else "verilator")
 
 
 def run_command(command, cwd, timeout):
@@ -68,20 +87,29 @@ def save_command(output, name, result):
 
 
 def parse_simulation(stdout, *_):
-    failures = [json.loads(s) for s in re.findall(rf"^{PREFIX}_FAILURE (\{{.*\}})$", stdout, re.M)]
-    summaries = re.findall(rf"^{PREFIX}_SUMMARY (\{{.*\}})$", stdout, re.M)
+    def rows(kind):
+        return [json.loads(s) for s in re.findall(rf"^{PREFIX}_{kind} (\{{.*\}})$", stdout, re.M)]
+    failures = rows("FAILURE")
+    summaries = rows("SUMMARY")
+    observations = rows("OBSERVATION")
+    timing = rows("TIMING_OBSERVATION")
     records = [int(s) for s in re.findall(rf"^{PREFIX}_CHECK_DONE (\d+)$", stdout, re.M)]
-    summary = json.loads(summaries[-1]) if summaries else {}
-    status = "incomplete"
-    if failures or summary.get("failures", 0):
-        status = "function_fail"
-    elif (len(summaries) == 1 and summary.get("checks") == EXPECTED_CHECKS and summary.get("failures") == 0
-          and records == list(range(1, EXPECTED_CHECKS + 1)) and f"{PREFIX}_TEST_PASS" in stdout.splitlines()
-          and f"{PREFIX}_INPUT_ERROR" not in stdout):
+    summary = summaries[-1] if summaries else {}
+    timing_counts = {rule: sum(r["check_id"] == rule for r in timing) for rule in TIMING_RULES}
+    timing_complete = all(timing_counts.values()) and summary.get("timing_checks") == len(timing) if TIMING_RULES else not timing
+    complete = (len(summaries) == 1 and summary.get("checks") == EXPECTED_CHECKS
+                and records == list(range(1, EXPECTED_CHECKS + 1))
+                and len(observations) == EXPECTED_CHECKS and timing_complete
+                and f"{PREFIX}_INPUT_ERROR" not in stdout)
+    status = "function_fail" if failures or summary.get("failures", 0) else "incomplete"
+    if complete and summary.get("failures") == 0 and f"{PREFIX}_TEST_PASS" in stdout.splitlines():
         status = "pass"
     return dict(status=status, checks_executed=summary.get("checks", len(records)), checks_expected=EXPECTED_CHECKS,
-                expected_cases=[1], completed_cases=[1] if status == "pass" else [],
-                failures=failures, first_failure=failures[0] if failures else None)
+                expected_cases=[1], completed_cases=[1] if complete else [], failures=failures,
+                first_failure=failures[0] if failures else None, observations=observations,
+                timing_checks_executed=len(timing), timing_rule_counts=timing_counts,
+                timing_checks_enforced=bool(TIMING_RULES), timing_complete=bool(timing_complete),
+                timing_failures=summary.get("timing_failures", 0))
 
 
 def wave_info(path):
@@ -94,23 +122,33 @@ def wave_info(path):
                 path=str(path), bytes=path.stat().st_size, timescale=" ".join(scale[1].split()) if scale else None)
 
 
+def hex_value(value):
+    try:
+        return int(value, 16)
+    except ValueError:
+        return None
+
+
 def build_trace_report(result):
     failure = result.get("first_failure")
     first = None
     if failure:
         first = dict(time=failure["time_tick"], t=failure["time_tick"], signal=failure["signal"],
             check_id=failure["check_id"], check_index=failure["check_index"], case_id=failure["case_id"],
-            dut_value=int(failure["actual"], 16), ref_value=int(failure["expected"], 16),
+            dut_value=hex_value(failure["actual"]), ref_value=hex_value(failure["expected"]),
+            dut_literal=failure["actual"], ref_literal=failure["expected"],
             mask=int(failure["mask"], 16), tolerance=failure.get("tolerance", 0),
             dut_path="tb.observed_value_dut[63:0]", ref_path="tb.observed_value_ref[63:0]", sampling_mode="scoreboard")
     return dict(status="ok" if first else "no_failure" if result["status"] == "pass" else "unavailable",
         runtime_top_module=TOP, dut_instance="dut", time_unit="1ps", first_divergence=first,
         waveform=result["waveform"], observation_scope="tb", design_scope="tb.dut",
-        sampling_event="original TB output check, marked by tb.check_valid",
+        sampling_event="original TB comparison at its unchanged sampling time",
         hint="The reference signal is the original TB expected value, not another RTL instance.")
 
 
 def verify(args):
+    if getattr(args, "verilator", None):
+        raise ValueError("This official baseline requires Icarus/vvp; replace --verilator with --iverilog and --vvp. No Verilator fallback is permitted.")
     root = args.source_dir.resolve()
     output = args.output_dir.resolve() if args.output_dir else Path(tempfile.mkdtemp(prefix=TASK + "-system-"))
     if not root.is_dir() or output == root or root in output.parents:
@@ -126,8 +164,12 @@ def verify(args):
         tree_sha256=digest_files(files, root), reference_rtl_auto_added=False, golden_rtl_used=False,
         dut_modules_auto_filled=False, formal_check_run=False, suite="original", provenance=PROVENANCE,
         spec_sha256=hashlib.sha256((HERE.parent / SPEC).read_bytes()).hexdigest(),
-        testset_sha256=digest_files([HERE / TB, HERE / (TASK + "_system_verify.py")], HERE))
+        testset_sha256=digest_files([HERE / TB, HERE / (TASK + "_system_verify.py"), HERE / "originals/manifest.json"], HERE),
+        baseline_kind="official_adapted", patch_version=PROVENANCE["patch_version"],
+        official_resource_hashes=PROVENANCE["sources"], simulator_versions={},
+        timing_checks_enforced=bool(TIMING_RULES), timing_checks_executed=0)
     try:
+        check_resources()
         if not sources:
             raise ValueError("source directory contains no .v or .sv files")
         staged = []
@@ -139,15 +181,25 @@ def verify(args):
             if source in sources:
                 staged.append(target)
         shutil.copy2(HERE / TB, output / "tb.sv")
-        executable = shutil.which(args.verilator)
-        if executable is None:
-            raise FileNotFoundError(f"Verilator not found: {args.verilator}")
+        shutil.copytree(HERE / "originals", output / "originals")
+        compiler = shutil.which(getattr(args, "iverilog", None) or default_tool("iverilog"))
+        runtime = shutil.which(getattr(args, "vvp", None) or default_tool("vvp"))
+        if compiler is None or runtime is None:
+            raise FileNotFoundError("The official baseline requires both iverilog and vvp; no fallback or skipped checks.")
+        for label, executable in [("iverilog", compiler), ("vvp", runtime)]:
+            version = run_command([executable, "-V"], output, 10)
+            if version["exit_code"] or version["timed_out"]:
+                raise ValueError(f"Cannot query {label} version")
+            result["simulator_versions"][label] = (version["stdout"] + version["stderr"]).strip().splitlines()[0]
         includes = sorted({dut, *(p.parent for p in dut.rglob("*") if p.is_file())})
-        command = [executable, "--binary", "--timing", "--trace", "--assert", "--top-module", "tb",
-            "--Mdir", str(output / "obj_dir"), "-o", TASK + "_sim", "-j", str(args.jobs), "-CFLAGS", "-O0", "-Wno-fatal"]
+        command = [compiler, "-g2012", "-gspecify", "-s", "tb", "-o", str(output / "simulation.vvp")]
+        if PREFIX == "CORDIC":
+            command += ["-D" + define for define in ["PIPELINE", "ROTATE", "RADIAN_16", "XY_BITS=16",
+                        "THETA_BITS=16", "ITERATIONS=16", "ITERATION_BITS=4", "CORDIC_1=19896"]]
         command += ["-I" + str(path) for path in includes] + [str(output / "tb.sv"), *map(str, staged)]
         write_json(output / "source_manifest.json", dict(design_sources=[str(p.relative_to(dut)) for p in staged],
-            reference_rtl_auto_added=False, compile_command=command, provenance=PROVENANCE))
+            reference_rtl_auto_added=False, compile_command=command, provenance=PROVENANCE,
+            tree_sha256=result["tree_sha256"], simulator_versions=result["simulator_versions"]))
         compiled = run_command(command, output, args.compile_timeout)
         save_command(output, "compile", compiled)
         if compiled["timed_out"]:
@@ -155,7 +207,7 @@ def verify(args):
         elif compiled["exit_code"]:
             result.update(status="compile_fail", error="see compile.log")
         else:
-            sim = run_command([str(output / "obj_dir" / (TASK + "_sim"))], output, args.timeout)
+            sim = run_command([runtime, "-n", str(output / "simulation.vvp")], output, args.timeout)
             save_command(output, "sim", sim)
             result.update(parse_simulation(sim["stdout"]))
             result["diagnostic_excerpt"] = sim["stdout"][-6000:]
@@ -168,6 +220,7 @@ def verify(args):
     result["waveform"] = wave_info(output / "wave.vcd")
     result["artifacts"] = {name: str(output / name) for name in ("result.json", "trace_report.json", "source_manifest.json",
         "compile.log", "sim.log", "tb.sv") if name in {"result.json", "trace_report.json"} or (output / name).is_file()}
+    write_json(output / "observations.json", result.get("observations", []))
     write_json(output / "trace_report.json", build_trace_report(result))
     write_json(output / "result.json", result)
     return result
@@ -184,7 +237,7 @@ def verify_system(generated_dir):
     runs = work / (TASK + "_runs")
     runs.mkdir(exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=runs))
-    result = verify(argparse.Namespace(source_dir=root, output_dir=output, verilator=default_verilator(),
+    result = verify(argparse.Namespace(source_dir=root, output_dir=output, iverilog=default_tool("iverilog"), vvp=default_tool("vvp"),
         jobs=1, compile_timeout=210, timeout=60))
     for name in published:
         if (output / name).is_file():
@@ -213,7 +266,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source_dir", type=Path, nargs="?")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--verilator", default=default_verilator())
+    parser.add_argument("--iverilog", default=default_tool("iverilog"))
+    parser.add_argument("--vvp", default=default_tool("vvp"))
+    parser.add_argument("--verilator", help="Removed backend: use --iverilog/--vvp; never silently falls back.")
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--compile-timeout", type=float, default=210)
     parser.add_argument("--timeout", type=float, default=60)
@@ -222,6 +277,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.list_cases:
         print(json.dumps(CASES, indent=2)); return 0
+    if args.verilator:
+        parser.error("--verilator is not supported by the restored official baseline; use --iverilog and --vvp")
     if not args.source_dir or not args.source_dir.is_dir():
         parser.error("provide the complete DUT source directory")
     if args.jobs <= 0 or any(not math.isfinite(t) or t <= 0 for t in [args.timeout, args.compile_timeout]):

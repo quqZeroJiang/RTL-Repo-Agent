@@ -4,7 +4,7 @@ RPG-ZeroRepo 是一个从规格文档生成代码、并结合工具检查和修�
 
 仓库也保留了基于 Repository Planning Graph（RPG）的通用软件仓库生成代码。下面的环境和运行说明以当前 `rtl_planner` 主线为主。
 
-网页 demo 和交互工作台已拆分至 `/home/mokita/RTL-Studio`。本仓库负责 Agent 核心、CLI、规格数据和原始运行工件；Studio 通过 Python 包依赖调用这里的 Agent。详见 [迁移说明](docs/rtl-studio-migration.md)。
+网页 demo 和交互工作台已拆分到独立的 RTL-Studio 仓库。本仓库负责 Agent 核心、CLI 和规格数据，运行工件保存在本地；Studio 通过 Python 包依赖调用这里的 Agent。详见 [迁移说明](docs/rtl-studio-migration.md)。
 
 ## 项目功能
 
@@ -13,7 +13,7 @@ RPG-ZeroRepo 是一个从规格文档生成代码、并结合工具检查和修�
 | 规格解析 | 从 Markdown 提取设计事实、来源依据和顶层接口 |
 | 架构规划 | 建立责任清单，提出并选择模块划分，记录层次和模块间约束 |
 | 模块与任务分解 | 检索模块相关规格，生成内部骨架、代码块和局部实现任务 |
-| RTL 生成与合并 | 逐任务生成代码片段及实现契约，合并成完整模块 |
+| RTL 生成与合并 | 逐块生成代码片段，按共享声明和依赖拼装完整模块 |
 | 检查与调试 | 调用语法检查器和配套验证脚本，结合日志、波形、KG 进行定位和修复 |
 | 恢复与记录 | 保存阶段工件、输入指纹、候选修改和检查结果，支持经核验的断点恢复 |
 
@@ -31,104 +31,66 @@ flowchart LR
 
 规划主线包含 Stage1—Stage6。Stage1—Stage4 准备事实、架构、骨架和任务；随后按模块执行 Stage5 片段生成和 Stage6 合并。源码中的阶段完成状态、语法通过状态和功能验证结果需要分别查看。
 
-规划使用责任细化流程：Stage2 保存可核验原文、类型化依赖、状态所有权与三种架构候选；Stage3 生成 JSON 结构块和行为义务草稿，程序补齐来源及继承契约，并渲染 Markdown；Stage4 确定性组装局部任务，不调用模型。规划门控重新读取实际 JSON，核验责任、来源、状态、义务、块和任务关系，通过后才进入 Stage5/Stage6。门控检查追踪与分配完整性，功能正确性仍由 RTL 验证判断。
+当前统一规划版本是 **`planning_compact_v1`**。仓库模式保留三候选架构、双轮排名和必要仲裁；模块模式只划分模块内部职责。Stage3 使用固定接口、共享声明及最小 `reads/writes` 功能块，Stage4 在两种模式下都只做程序排序、不调用模型。Stage5 只生成代码片段，Stage6 先确定性拼装，结构集成失败最多请求一次合并，再交给统一验证和 YAML debug 后端。
 
-当前规划策略为 `planning_harness_v2`，节点检查点为 `planning_node_v2`；Stage3 骨架及 Stage4 计划使用 v3 schema。首次升级需要重新执行 Stage1—Stage4，旧失败草稿不会自动导入。新版本按阶段模板、模型配置、规格内容及实际上游产物核验恢复。`skeleton.json` 是骨架权威数据，`skeleton.md` 是可重建阅读视图；手工编辑 Markdown 不改变规划。旧时序兼容字段继续为空。
+原始规格和图片各冻结一份；需求使用短来源 ID。模型上下文只包含当前块、相关原文、接口、共享声明和直接依赖，其他内容通过工具读取。已移除逐条行为义务、状态角色覆盖、合同副本、证据逐字绑定及长篇自评。KG、AST、仿真、波形、阶段/片段检查点与修复预算继续保留。
 
-### 契约驱动的生成与组合
+新版必须新建批次。旧检查点不转换、不重新生成；历史批次通过修改前冻结的运行时续跑。字段审计、离线成本口径、恢复命令及验证记录见 [精简规划说明](docs/compact-planning.md)。离线结构缩减不能当成已测得的账单降幅。
 
-生成阶段默认在现有 Stage1—Stage4 产物上执行三个机制，无需升级规划 schema：
+## 在云服务器上运行
 
-1. **契约细化与任务约束。** Stage5 先统一共享符号和状态绑定，再按任务细化主责义务的行为关系。接口、任务、义务归属由程序固定，声明和驱动权限由有效绑定导出。每条关系必须引用允许的规格块并提供原文摘录；引用校验不等于证明表达式完整表达了规格。合法条目立即持久化，错误条目独立修复，预算耗尽也保留已接受内容。绑定完整时按依赖选择前序实现；绑定不完整时保留全部前序上下文。
-2. **独立观测与局部检查。** tree-sitter 从实际片段提取 Observed Contract，区分函数局部赋值、共享写入、条件依赖和时钟事件。检查权限、位宽、驱动重叠、敏感列表及时间结构；明确偏离进入有限局部修复。有效关系不受模块整体是否完整限制：依赖不足时记录待执行，片段齐备后补查，合并后再次检查。即时检查和补查共用持久化的片段修复预算。原有模型自报契约保留为解释材料。
-3. **契约感知组合。** 程序分析所有权、生产消费关系、组合环及假设兑现，生成显式合并计划。Agent 按计划组合或补齐缺失实现；ReAct、raw merge 回退和恢复路径均复查最终模块。语法修复及系统 debug 改动后刷新实际交付代码的证据。
-
-合并需要重命名共享内部信号时，计划必须记录无名称捕获的一一映射；端口与逻辑行为要求保持固定，检查器据映射建立物理绑定视图。映射变化会使合并缓存及检查证据失效。
-
-行为检查使用来自规格与预期契约的受限关系模板，覆盖组合表达式、常量位映射、条件选择、布尔不变量、复位、优先级状态更新和保持。模板确定性生成测试外壳，使用 Verilator 执行有限二态仿真。只有表达式相同且已执行检查的提供者不变量，才能为相应局部假设提供有限证据；外部环境假设仍须另行验证。
-
-`state_update.applies_when` 表示当前义务的检查生效条件，为假时不约束本次更新；`guard` 表示更新使能，在检查生效而使能为假时要求目标保持。两者均在时钟有效边沿前采样。例如复位义务只在复位有效时生效，加载义务只在规格规定的加载条件下生效，保持义务只在没有更新时生效。无有效采样仍记为 `unknown`。生成 RTL 前，程序对同一寄存器的重叠 Expected 规则做独立有限一致性检查：同时提出的冲突关系一起退回细化，其他合法关系保留；具体反例和结果进入 `generate/traces/contract_checks/<module>/expected_consistency/`。来源摘录校验和有限检查均不证明自然语言等价或完整一致性，工具不可用和未兑现假设会留证；不会通过 RTL 修复放宽 Expected。
-
-共享绑定先读取完整子模块接口，显式记录每个子模块端口的连接、声明者、驱动者和消费者。漏掉控制输出也不能以模型自报完整结案；合并后的实际连接会再次核对。端口声明由骨架确定，模型重复填入片段声明者时按此权威信息纠正并留存转换记录，不授予片段重声明端口的权限。
-
-封存前，程序从已接受 Expected 的表达式、生效条件和复位值补齐内部组合信号的消费者边，记录关系、义务与来源；这一协调不读取候选 RTL，也不改变行为表达式、声明者、驱动者或规划状态权限。历史契约升级时保留旧封存内容，绑定修订改变契约指纹，使旧生成及检查证据失效。`refinement_status=complete` 仅表示绑定结构完整，行为覆盖和执行结果单独统计。明确的定宽二态常量可以连接宽度匹配的子模块输入，不作为缺失子模块实现的替身。
-
-独立 AST 检查将缺失的自有内部声明反馈给局部修复。解析器对拼接表达式存在歧义时，只在解析副本中给元素加括号，并映射回原始字节和行号；其他语法错误仍降低覆盖。检查器版本为 `contract_checker_v7`。仅绑定覆盖状态变化时，可复用输入完全相同的已接受关系和原请求预算，不重新申请细化预算。
-
-矩阵绑定可记录 `layout`（行列数、元素位宽、行/列优先及首元素在 MSB/LSB），附原文引用。局部检索遗漏的全局布局原文以 `Gxxxx` 上下文提供，不新增义务。行列循环移位可使用通用 `permutation` 模板，程序依据源与目标布局确定性生成位段表达式，拒绝与模板不一致的手写表达式。关系仍须引用自己的主责来源，只有实际参与的布局依据可作为附加来源；这不替代对模型所选布局、偏移和生效条件的语义审查。
-
-每个检查项记录 `pass`、`fail`、`unknown` 或 `skipped`，并附带方法、来源、位置和工具诊断。AST 覆盖、有限仿真和系统验证分别记录。解析歧义、参数化位宽、未完成的宏展开、复杂时序和无法表达的算法义务会明确保留为未验证；有限仿真不构成形式证明，也不证明自然语言规格已经完整形式化。通用模板中不包含 AES 专用参考函数。
-
-生成与合并采用有界循环。请求、片段、契约、合并、工具或生成阶段 KG 操作失败后先重试或修复，预算耗尽则保存问题并继续可执行工作。缺失片段可交给合并 Agent 按规划补齐，缺失子模块不会直接跳过父模块生成；必要 RTL 不齐时系统验证标为不可执行。用户取消信号继续向外传播。`planning_gate` 仍负责生成前的规划完整性检查。
-
-执行循环参考 pi harness 的回合边界、持久化响应和结构化错误反馈：完整响应先落盘再校验，恢复时按输入指纹重验，拒绝结果只作为后续修复反馈。运行不依赖 pi、Node.js 或其模型服务。
-
-调试 Agent 的工具参数在流式接收时先缓冲，完成后统一校验 JSON 对象；文本和用量信息继续流式传递。这避免长 RTL 参数的反复前缀修复，也防止执行尚未完成的工具参数。
-
-语法修复任务在独立 lint 验证通过后结束；功能调试继续使用各自的验证目标。
-
-可通过 `rtl_module_planner.generation_contracts` 调整预算，默认值如下：
-
-```yaml
-rtl_module_planner:
-  generation_contracts:
-    refinement_retry_epoch: 0
-    fragment_repair_attempts: 2
-    merge_repair_attempts: 2
-    simulation_vectors: 128
-    simulation_cycles: 32
-    simulation_seed: 0
-    simulation_timeout_seconds: 120
-```
-
-上述修复预算是新增契约检查的预算，原有请求与格式修复预算继续生效。行为检查额外包含边界输入和复位定向激励；无有效采样、工具缺失或依赖未兑现不会计为通过。
-
-片段齐备后的补查共用一个模块仿真批次，结果仍归属各任务及义务。测试外壳以循环执行输入序列，避免重复展开参考表达式；有限批次使用两路编译和低优化，减少构建开销，超时仍记为未验证。
-
-共享绑定和每个任务的关系细化分别最多请求 3 次，连续两次没有新增有效条目时提前停止。普通恢复继续剩余预算；显式提高 `refinement_retry_epoch` 才为未决细化分配新一轮预算，累计次数保留。已接受条目不因重试放宽。细化工作状态位于 `generate/state/contract_refinement/`；新策略为 `contract_generation_v3`，旧生成契约按原始序列化内容核验并保留为历史依据，不能当作新策略的生成或检查证据，Stage1—Stage4 不需重跑。
-
-修复请求对骨架与任务中完全相同的状态和义务只保留一份定义，并保留全部原文和独有决策；检查错误直接定位未决条目，避免重复嵌入候选。来源摘录允许换行、空格的表示差异，但不能替换文字或把 EV 阅读引用当成规格块 ID。请求失败会保留之前的语义问题；重启可先用程序重验已有完整候选，不因此增加模型预算。
-
-合并契约修复也在请求前持久化消耗次数，并在语法复查及重启后保留；预算损坏时记录诊断，不重置次数。升级期间可从保留的当前契约请求记录继承已消耗预算。
-
-可用下列命令回放旧失败响应并执行隔离的真实 AES 生成验收（第二条会调用当前配置模型）。验收读取、核验并复制现有规划，不启动系统 debug，生成产物和错误注入记录均在独立目录；已有验收目录需加 `--resume`。目标关系未建立、未执行或注入未被发现时，方法验收记录失败，即使 RTL 生成完成也不会算通过。
+仓库包含 Agent 源码、`rtl_dataset/`、`rtl_dataset_module/` 和 `RealBench/` 输入资源。
+Python 环境、凭据、数据库状态和实验结果不随仓库上传。
 
 ```bash
-python scripts/accept_generation_contracts.py --root rtl_outputs/_acceptance/contracts_replay --replay-only
-python scripts/accept_generation_contracts.py --root rtl_outputs/_acceptance/contracts_aes
-# 模型运行结束后，独立刷新当前交付文件的检查与错误注入证据（不请求模型）
-python scripts/accept_generation_contracts.py --root rtl_outputs/_acceptance/contracts_aes --evaluate-only
+git clone https://github.com/Zpressen/RTL-Repo-Agent.git
+cd RTL-Repo-Agent
+python3.12 -m venv .venv-rtl
+source .venv-rtl/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements-rtl.txt
+python -m pip install --no-deps -e .
+python -m pip check
 ```
 
-当前片段契约、Observed 和检查记录位于 `generate/metadata/contracts/<module>.json`，组合计划位于 `generate/metadata/composition/`，合并后和最终检查位于 `generate/metadata/contract_checks/`。`generate/metadata/contract_summary.json` 分别汇总生成完成情况、失败任务、检查覆盖及修复次数。固定 Expected 契约和有界回合检查点保存在 `generate/state/`，仿真外壳与诊断保存在 `generate/traces/contract_checks/`。
+系统需要 C/C++ 编译器、`make`、Verilator 和 Icarus Verilog / `vvp`。
+Ubuntu 可用 `sudo apt-get install build-essential python3.12-venv verilator iverilog`，
+也可单独安装 HDL 工具链后加入 `PATH`；具体 Python 包名取决于系统版本。
+无需复制本机 Conda 或虚拟环境。`requirements-rtl.txt` 记录本机已检查的直接依赖，
+传递依赖未完全锁定，本次没有在空环境重新联网安装。
 
-恢复分别核验生成输入与检查输入。预期契约变化会使受影响的生成失效；仅检查器或测试设置变化时刷新检查证据。旧生成缓存必须满足新的契约来源绑定才能复用。首次启用时保留现有规划及历史接受版本；`compact` 可清理仿真构建目录，保留检查外壳、结果和未解决诊断。
-
-更详细的实现说明见 [RTL Agent 功能、架构与实现说明](docs/rtl_agent_system_description.md)。该文档包含迁移前的产品层描述，网页路径以本 README 和迁移说明为准。
-
-## 在当前机器上运行
-
-已有 Agent 环境位于仓库根目录的 `.zerorepo/`。在仓库根目录执行：
+配置模型服务和 Neo4j 密码后启动数据库（使用已有 Neo4j 时跳过启动命令）：
 
 ```bash
-cd /home/mokita/RPG-ZeroRepo
-source .zerorepo/bin/activate
+export DEEPSEEK_API_KEY='填写模型服务密钥'
+export NEO4J_PASSWORD='设置自己的数据库密码'
+docker compose -f zerorepo/rtl_impl/rtl_kg/docker-compose.dev.yml up -d neo4j
+```
 
-# 当前机器的 RealBench 环境中提供了 Verilator。
-export PATH="/home/mokita/miniconda3/envs/realbench/bin:$PATH"
+密码必须与数据库实际密码一致；已初始化的 Neo4j 数据卷不会因修改环境变量自动重置密码。
+主配置继续启用 KG 和 Codex 调试。选择 Codex 或 Claude Code 时，须另外配置相应 CLI；
+也可将 `rtl_debug.backend` 设为 `repo_react` 使用 Python 调试后端。
 
-python --version
+先检查本次安装和输入资源，再启动实验：
+
+```bash
 verilator --version
+iverilog -V
+python scripts/run_rtl_experiments.py list --benchmark realbench
+python scripts/check_module_flow_resources.py
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks module:sd_crc_7 --agents zerorepo --rtl-flow module \
+  --config configs/zerorepo_config.yaml --dry-run
 
-# 以 AES 加密规格为例，启动真实的规划、生成和配置中启用的调试。
-bash scripts/run_main.sh rtl_dataset/aes_cipher_hard/aes_cipher_system_hard.md
+# dry-run 通过后去掉 --dry-run 即启动实验并调用模型。
+# 系统级实验使用现有 rtl_dataset 任务：
+python scripts/run_rtl_experiments.py run --tasks aes_cipher_top \
+  --agents zerorepo --config configs/zerorepo_config.yaml --dry-run
 ```
 
-运行前确认 [configs/zerorepo_config.yaml](configs/zerorepo_config.yaml) 中的模型、服务地址、凭据、KG 和调试后端适合本次任务。启动生成会调用配置的模型服务。
-
-当前配置选择了 `rtl_kg.enabled: true`、`rtl_kg.mode: required` 和 `rtl_debug.backend: codex`，因此需要 Neo4j 可连接，以及相应调试后端可用。`rtl_debug.codex_use_llm_config: true` 使 Codex debug 也使用主 `llm` 配置的 DeepSeek 模型、地址和密钥，通过原生 Responses API 连接。新环境可以先使用下文的最小配置，再接入这些能力。
-
-本机环境核对日期：**2026-11-03**。`.zerorepo/` 使用 Python **3.12.3**；`uv pip check --python .zerorepo/bin/python` 已确认当前安装的 213 个包依赖兼容。这是现有环境检查，不等同于全新安装或真实模型任务验收。
+结果默认写入被 Git 忽略的 `rtl_experiments/`，主流水线结果写入 `rtl_outputs/`。
+不要提交本机密钥；需要本地 YAML 时使用被忽略的 `configs/*.local.yaml`，通过 `--config` 指定。
+更多参数见 [run_command.md](run_command.md)。
 
 ## 新建 Python 环境
 
@@ -178,6 +140,7 @@ source .venv-rtl/bin/activate
 
 | 文件 | 当前用途与注意事项 |
 | --- | --- |
+| `requirements-rtl.txt` | 当前 RTL CLI 的直接依赖版本，与本机兼容环境一致 |
 | `requirements.txt` | 历史完整依赖集合，包含 ML、评测和旧版 LlamaIndex 等依赖 |
 | `requirements_fixed.txt` | 另一组历史通用依赖，仍保留部分旧版本约束 |
 | `zerorepo/rtl_impl/rtl_kg/requirements.txt` | KG 子项目的历史依赖说明，tree-sitter 约束与当前环境不同 |
@@ -186,12 +149,12 @@ source .venv-rtl/bin/activate
 
 ## 模型与运行配置
 
-主配置为 [configs/zerorepo_config.yaml](configs/zerorepo_config.yaml)，主要字段如下：
+主配置为 [configs/zerorepo_config.yaml](configs/zerorepo_config.yaml)，密钥和数据库密码分别读取 `DEEPSEEK_API_KEY`、`NEO4J_PASSWORD`，主要字段如下：
 
 | 配置项 | 作用 |
 | --- | --- |
 | `llm` | 模型 provider、名称、凭据、服务地址和生成参数 |
-| `rtl_module_planner.retrieval_limits` | 规格检索的输入和上下文规模限制 |
+| `rtl_module_planner.retrieval_limits` | 原文分块大小及按需读取数量限制 |
 | `rtl_module_planner.request_policy` | 按检索、生成及具体阶段控制模型请求等待与重试策略 |
 | `rtl_kg` | 是否启用 KG、失败策略和 Neo4j 连接 |
 | `rtl_debug` | 是否启用调试、调试后端、验证资源根目录和尝试预算 |
@@ -275,7 +238,7 @@ PY
 
 ### 配置系统验证与调试
 
-完整的系统验证需要匹配当前设计的验证脚本、TB、激励和参考资源。当前适配包含 RealBench 目录约定，默认根目录是 `/home/mokita/RealBench`，它是仓库外的依赖，不会随本仓库自动安装。
+完整的系统验证需要匹配当前设计的验证脚本、TB、激励和参考资源。本仓库已包含 `RealBench/`，默认使用仓库内数据；若不存在，则兼容同级目录及 `~/RealBench`。可用 `ZEROREPO_REALBENCH_ROOT` 指定另一数据根目录；显式 `--dataset` 和参考目录配置优先。来源、原始文件校验值和路径适配见 [数据说明](RealBench/VENDORED.md)。
 
 ```yaml
 rtl_debug:
@@ -333,7 +296,99 @@ python scripts/run_rtl_experiments.py run \
 
 上例仅使用 ZeroRepo，创建独立的 `run_001` 至 `run_005`，分别从同一份规格开始生成和验证，使用各自的进程、工作目录和运行状态。测试其他 Agent 时，将 `--agents zerorepo` 替换为 `--agents codex` 或 `--agents claude_code` 即可。
 
-`--tasks` 使用 `rtl_dataset` 中的目录名，`all` 选择全部任务。`--repeats` 为任意正整数；`--concurrency-per-task` 限制为 1–5，额度由该任务下的所有 Agent 和重复实验共享。默认均为 1，不设置全局并发上限。
+`--tasks` 使用 `rtl_dataset` 中的目录名，`all` 选择全部任务。`--repeats` 为任意正整数；`--concurrency-per-task` 限制为 1–5，额度由该任务下的所有 Agent 和重复实验共享。默认均为 1。可通过 `--max-active-runs` 设置全批次上限；原系统任务默认不限，RealBench 模块任务默认 5。
+
+#### RealBench 模块级实验
+
+ZeroRepo 可加 `--rtl-flow module`，在原 `PlannerRunner` 中运行模块流程：保留 Stage1 规格与图片理解、Stage2 模块内职责划分、Stage3 内部骨架、Stage4 分块计划以及 Stage5/6 生成与拼装，删除仓库架构搜索及跨模块规划。知识图谱继续按 YAML 写入和查询模块证据、职责、信号、代码与验证结果；固定依赖只提供接口，不生成其实现。默认 `--rtl-flow repo` 使用同一精简结构进行仓库架构规划，Codex/CC adapter 不受此参数影响。
+
+```bash
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks aes_inv_cipher_top --agents zerorepo --rtl-flow module --repeats 5 \
+  --concurrency-per-task 5 --max-active-runs 5 \
+  --config configs/zerorepo_config.yaml --dry-run
+```
+
+去掉 `--dry-run` 才启动实验。流程及版本写入批次、汇总与检查点，`resume/retry` 自动继承；旧批次不能原地切换流程。模块流程使用冻结的接口，支持旧式端口声明、宏配置和组合 ROM；统一模块验证及 YAML debug 后端负责编译与功能修复，不再额外启动一套语法修复循环。首次完整候选结果和最多 15 轮修订后的独立复验分开记录；环境错误保留候选和预算，标为可恢复中断，不驱动模型盲改代码。
+
+模块编译跨进程限制为 1，锁等待不计入编译时限；队列等待时间与实际编译耗时分别保存在编译结果中。全部 60 项的资源与接口检查可运行 `python scripts/check_module_flow_resources.py`，报告在本地保存为 `docs/module-flow-resource-audit.json`（不提交）。完整命令见 [run_command.md](run_command.md#zerorepo-模块规划流程)。
+
+模块接口提取保留条件编译分支。ZeroRepo 在首次模型请求前编译检查冻结接口与固定依赖接口；原始固定资源损坏会保存现场并中断。宏头文件直接复制原文件，作为只读输入提供给 Stage3，必要 include 统一放在模块声明之前。模型生成的内部声明在 Stage3 保存前编译检查，出错只修正 `declarations`，沿用原请求预算；Stage5 不再重复单独检查共享骨架并将此类模型错误标为工具中断。Codex debug 仅容许 `.git`、`.codex`、`.agents` 三个空运行目录，目录内容、符号链接和规格改动仍会阻止交付；交付错误报告为工具中断，不以旧 RTL 的复验失败代替。此修正不改变模型配置、阶段或修复预算，新代码使用新批次运行，历史结果保持原样。
+
+运行结果按机器和工具链而异，生成的本地验证报告不纳入版本控制。可用 `python scripts/validate_module_flow_backend.py` 重跑这三项本地验证；该命令会编译仿真，不调用模型、不修改数据集或历史实验。
+
+加 `--benchmark realbench` 使用原 RealBench 的 60 个模块任务（SDC 14、AES 6、E203 40）。默认读取本仓库内的 `RealBench/`，也可通过 `--dataset /path/to/RealBench` 指定。仅生成指定目标及必要的私有 helper；原验证环境提供固定依赖，不能重新生成这些依赖。ZeroRepo 保留现有 Stage1—Stage6、YAML 模型和 debug 后端，并把模块边界加入规划与续跑指纹。Codex、Claude Code 和自定义 Agent 使用同一个模块验证入口。
+
+```bash
+python scripts/run_rtl_experiments.py list --benchmark realbench
+
+# 检查单模块或多模块组合；不编译、不调用模型、不创建实验目录。
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks aes_sbox sd_crc_7 aes_key_expand_128 \
+  --agents zerorepo codex claude_code --repeats 5 \
+  --concurrency-per-task 2 --max-active-runs 5 \
+  --config configs/zerorepo_config.yaml --dry-run
+
+# 正式运行一个模块。
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks sd_crc_7 --agents zerorepo --repeats 5 \
+  --concurrency-per-task 5 --config configs/zerorepo_config.yaml
+
+# 顺序运行 SDC 的全部 14 个模块；同一模块的 5 次运行仍可并发。
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks sdc_controller_top --agents zerorepo --repeats 5 \
+  --concurrency-per-task 5 --config configs/zerorepo_config.yaml
+
+# AES/E203 同样支持顶层名，展开为顶层及其依赖的模块任务。
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks aes_cipher_top --agents zerorepo --repeats 5 \
+  --concurrency-per-task 5 --config configs/zerorepo_config.yaml
+
+# 全部 60 项，三种 Agent，各重复 5 次；全批次同时运行最多 5 次。
+python scripts/run_rtl_experiments.py run --benchmark realbench \
+  --tasks all --agents zerorepo codex claude_code --repeats 5 \
+  --concurrency-per-task 2 --max-active-runs 5 \
+  --config configs/zerorepo_config.yaml
+
+# 单独校准全部原版实现；不需要模型配置，也不调用 API。
+python scripts/calibrate_realbench_modules.py --workers 3
+```
+
+实际批次启动前会先校准所选任务的原版实现；成功记录按原验证资源和工具链指纹复用，失败只阻塞对应任务。校准记录在 `rtl_experiments/_calibrations/realbench/`，独立全量审计在其中的 `audits/<timestamp>/summary.json`。保持原 TB、stimulus、参考实现和 Makefile 编译配置，构建线程数改为 1；若新工具仅因 warning 退出，保留 `compile_native.log` 后用 `-Wno-fatal` 重试，真实编译错误不作此处理。区分编译、功能、超时、工具错误及缺少完整检查证据；采样数须与原版校准一致。校准失败不自动改写原 TB。
+
+校准报告保存在本地输出目录，不纳入版本控制。原 TB 汇总与逐信号统计不一致时，任一明确的 mismatch 均会判失败；结果保留原始统计供审计。
+
+可用顶层任务组如下，均按 `benchmark_info.py` 的传递依赖展开；固定外部依赖不作为生成任务。
+
+| `--tasks` | 模块数 |
+| --- | ---: |
+| `sdc_controller_top` / `sdc_controller` | 14 |
+| `aes_cipher_top` | 4 |
+| `aes_inv_cipher_top` | 5 |
+| `e203_cpu_top` | 40 |
+| `e203_ifu` | 6 |
+| `e203_exu_alu` | 8 |
+
+这些顶层名现在表示整组；仅测试自身用 `module:<模块名>`，例如 `module:aes_cipher_top`。设计族入口 `sdc`（14 项）、`aes`（6 项）、`e203_hbirdv2`（40 项）继续可用。任务组遵循原模块定义顺序；当前模块的所有 Agent、重复实验及最终复验结束后再开始下一个，失败或阻塞后继续下一模块。`--dry-run` 显示展开顺序，`retry/resume` 继承顺序。组间共享模块按首次出现去重；其他单模块名和 `all` 的原有并行调度保持不变。E203 CPU 展开包含原 `system_info` 漏列的 `e203_cpu`。
+
+公开输入包括原规格、现存引用图片、宏头文件及依赖接口声明，不包含目标或依赖实现。原验证资源单独快照并校验指纹。每轮 `verification/history/check-*` 保留 `compile.log`、`sim.log`、`result.json`、`trace_report.json`、`source_manifest.json` 和可用的 `wave.vcd`；最终结果来自框架对最终 RTL 快照的独立复验。`initial_evaluation_status` 记录第一次验证结果，`evaluation_status` 为最终复验结果；验证调用数、Agent 自报修复轮数分开记录，不能将修复后的成功率视为一次生成 pass@k。
+
+模块实验由框架强制执行 15 次修订上限：首次提交不计修复，因此最多接收 16 个 RTL 版本。按冻结源码指纹识别提交，未修改的重复验证复用结果；回退至以前版本也消耗一次修订。验证服务在编译前锁定预算，并冻结获准源码；达到上限后 Worker 停止 Agent 及子进程，最后对获准版本独立复验，不接收超额修改。最后版本通过仍记为 `completed / pass`；失败则记执行状态 `repair_budget_exhausted`，功能评测结果独立记录。
+
+账本及候选源码保存在批次的 `repair_budgets/<run_id>/attempt_*/`。Agent 通过本 attempt 内的文件队列请求验证，受信 Worker 维护账本，避免沙箱写权限问题。监控显示 `repairs=已用/上限`，JSON/CSV 记录 `repair_rounds_used`、`candidate_submissions`、`max_repair_rounds`、`repair_budget_exhausted`、`stop_reason`。`resume` 保留原 attempt 和已用预算，不重跑已结束项；`retry` 是显式创建新独立 attempt，重新计数。旧 attempt 有验证历史但无强制预算账本时，恢复会报错，不会重置次数。系统级预算不变，当前已经运行的 Worker 不热更新，代码不会自动重启现有实验。
+
+查询本轮波形的只读入口（`--check-dir` 使用验证打印的工件目录）：
+
+```bash
+python scripts/run_rtl_experiments.py wave --check-dir <check_dir> --mode signals
+python scripts/run_rtl_experiments.py wave --check-dir <check_dir> \
+  --mode probe --signals tb.CRC_dut tb.CRC_ref --time-range 0 100
+python scripts/run_rtl_experiments.py wave --check-dir <check_dir> --mode first-divergence
+```
+
+查询时间为 VCD ticks，输出附带 timescale；TB 日志中的 `$time` 保留原单位。未导出的内部信号或缺失波形会明确返回诊断，不会推断为通过。`status/watch/retry/resume` 与系统实验使用相同命令，不需要再次指定 benchmark；retry/resume 继承全局并发，校验输入与 oracle 指纹。resume 继续原 attempt，retry 保留旧 attempt 后显式创建新 attempt。输出层级仍为模型 / Agent / 批次 / 任务 / 次数 / attempt，汇总另带 benchmark、任务粒度和设计族。
+
+#### 批次目录与通用配置
 
 工作目录和产物默认存放到新的目录，层级为 **模型 / Agent / 批次 / 任务 / 实验次数 / 尝试次数**：
 
@@ -354,12 +409,12 @@ rtl_experiments/
 
 三个 Agent 均读取指定 YAML 的 `llm`。切换模型时更换 YAML 或修改其中的 `llm.model`，再启动新批次，会自动归入对应模型目录。Codex 要求 Responses 兼容接口；Claude Code 要求 Anthropic 兼容接口。DeepSeek 地址会自动适配；其他双协议服务可通过 `experiments.agents.claude_code.base_url` 指定 Anthropic 地址，但不会更改共享模型。无法映射的生成参数记录在 `experiment.json`，不会宣称不同 CLI 的全部采样参数相同。凭据经环境变量传递，持久化配置与日志脱敏，不修改全局 CLI 配置。
 
-启动前会检查所选 CLI、Verilator 和验证参考资源；ZeroRepo 启用 KG 时，还会只读检查 Neo4j 连通性与认证。必需依赖不可用的组合标为 `blocked`，其他组合继续运行，不会自动关闭 KG。当前机器未在 PATH 中发现 `claude`。旧脚本的参考路径失效时，会尝试在 `experiments.reference_root`、`rtl_debug.oracle_root` 或默认的 `~/RealBench` 下按相同布局重定位；仅在全部必需文件齐备时采用。也可按任务指定参考目录。在原 YAML 中增加：
+启动前会检查所选 CLI、Verilator 和验证参考资源；ZeroRepo 启用 KG 时，还会只读检查 Neo4j 连通性与认证。探针查询限时 30 秒，以容纳数据库冷启动；事务超时会单独提示数据库就绪或资源负载问题。必需依赖不可用的组合标为 `blocked`，其他组合继续运行，不会自动关闭 KG。选用 Claude Code 时需确保服务器的 PATH 中存在 `claude`。旧脚本的参考路径失效时，会尝试在 `experiments.reference_root`、`rtl_debug.oracle_root` 或默认的仓库内 `RealBench/`（兼容外部目录）下按相同布局重定位；仅在全部必需文件齐备时采用。也可按任务指定参考目录。在原 YAML 中增加：
 
 ```yaml
 experiments:
   # python: /absolute/path/to/python
-  toolchain_bin: /home/mokita/miniconda3/envs/realbench/bin
+  # toolchain_bin: /path/to/verilator/bin  # 默认从 PATH 查找
   agents:
     claude_code:
       binary: /absolute/path/to/claude
@@ -369,7 +424,7 @@ experiments:
       reference_dir: /absolute/path/to/e203_ifu/verification
 ```
 
-按任务需要配置 `reference_dir`；脚本不会复制 Golden RTL 到 Agent 输入。Codex / Claude Code 使用统一任务提示词，要求纯 Verilog、模块化实现、最多 30 轮修复及 `process.md` 过程记录。修复轮数是提示词约束，验证调用次数与 Agent 自报轮数分别记录。目录读取范围通过独立工作目录和提示词约束，不提供操作系统级读取隔离。
+按任务需要配置 `reference_dir`；脚本不会复制 Golden RTL 到 Agent 输入。Codex / Claude Code 使用统一任务提示词，要求纯 Verilog、模块化实现、系统级最多 30 轮 / 模块级最多 15 轮修复及 `process.md` 过程记录。系统级修复轮数仍为提示词约束；模块级由框架强制限制。验证调用次数、框架修订计数与 Agent 自报轮数分别记录。目录读取范围通过独立工作目录和提示词约束，不提供操作系统级读取隔离。
 
 在另一个终端监控，`<batch_id>` 替换成启动时打印的 ID；使用自定义输出根目录时，相应命令加同一个 `--output-root`，也可以直接传 `_batches` 下的批次目录：
 
@@ -380,11 +435,24 @@ python scripts/run_rtl_experiments.py status --batch <batch_id> --json
 # 新建 attempt，保留旧目录；默认重试所有失败、中断、取消或阻塞的实验。
 python scripts/run_rtl_experiments.py retry --batch <batch_id>
 python scripts/run_rtl_experiments.py retry --batch <batch_id> --run-ids fpu--codex--003
+
+# 按顺序继续原批次；成功、失败和环境错误等已结束结果均保留，不重新抽样。
+python scripts/run_rtl_experiments.py resume --batch <batch_id>
+python scripts/run_rtl_experiments.py resume --batch <batch_id> --dry-run
+
+# 旧 ZeroRepo 检查点复制模式，仅在明确需要新 attempt 时使用。
+python scripts/run_rtl_experiments.py resume --checkpoint --batch <batch_id>
 ```
 
 每 5 秒检查状态，中断或异常退出时显示模型、Agent、任务、次数和日志位置，并写入 `events.jsonl`。默认 30 分钟无日志、事件或 RTL 更新时仅提示疑似停滞。可设置 `--stall-seconds`；整次实验默认没有硬时限，可通过 `--timeout-seconds` 显式设置。Agent 内部的请求、工具和调试预算仍按各自配置执行。Ctrl+C 停止调度并清理子进程，不自动重试。若调度器被强制杀死，已启动的独立 worker 可继续运行，`watch` 会报告调度器失联并刷新汇总。
 
 执行状态和评测状态分别保存；CLI 退出码 0 不表示 RTL 正确，最终依据原始验证资源的独立复验。启动失败且未产生 RTL 时标为 `evaluation_status: not_run`，不会计为功能验证失败；终端和汇总会包含日志中的具体错误原因。`retry` 使用本批次输入快照并重新读取原 YAML，允许更换密钥；模型或其他配置变化须新建批次。正在运行的批次不能同时重试。
+
+`resume` 默认是批次继续：只重新调度中断或未开始的任务，保持原模块顺序、attempt、工作目录、修复预算和累计执行耗时；已结束的成功、失败、环境错误、超时、预算耗尽和阻塞项均保留原结果。Codex 使用原 `CODEX_HOME` 中的明确 session ID，通过 `codex exec resume <SESSION_ID>` 继续原上下文；缺少会话时直接报错，不退回从零生成。ZeroRepo 在原目录使用 `--resume` 检查点；Claude Code 使用原 session；自定义 Agent 已开始的任务需要显式 `resume_command`。若中断发生在最终复验阶段，只补完复验。日志追加保存，token 用量以会话累计值记录，修复次数不重置，暂停时间不消耗硬时限。模型与实验配置必须不变，仅允许更新凭据。`--dry-run` 显示未完成项，不调用模型。
+
+若 Codex 仅启动了进程就被中断，尚无会话、日志输出、工作文件、候选提交或 token 用量，且本地状态库（含 WAL）中没有任何 thread，恢复会在原 attempt 中完成首次启动。这属于尚未开始生成的任务；已有生成或会话证据却丢失会话时仍拒绝从头生成。该判定只读取原记录，数据库检查在临时副本上执行。
+
+`resume --checkpoint` 保留旧 ZeroRepo 检查点复制模式：复制 workspace 到新 attempt，保留原 attempt，继承模块修复账本，允许调整请求等待策略和凭据，累计预算继续保留。模型参数、规格与规划设置改变须新建批次。该显式模式与常规批次继续分开统计。`retry` 则从头重做被选中的未通过实验，创建新 attempt 并重新计算修复预算。
 
 添加其他 Agent 可在 YAML 注册参数数组形式的命令，无需 shell 拼接：
 
@@ -429,14 +497,14 @@ bash scripts/run_main.sh rtl_dataset/sdc --plan
 # 继续逐模块生成、合并、语法检查与有限次数修复，系统 debug 前停止
 bash scripts/run_main.sh rtl_dataset/sdc --generate
 
-# 继续未解决的语法修复及系统功能 debug
+# 继续统一验证及功能 debug
 bash scripts/run_main.sh rtl_dataset/sdc
 
 # 批量案例同样支持断点
 bash scripts/run_main.sh --plan
 ```
 
-模块语法修复达到次数上限后，会记录失败并继续处理其他模块。**生成阶段结束允许存在待修复语法问题**；摘要会列出待处理模块，具体结果位于 `generate/metadata/stage6_merge.json` 的 `debug_files`。规划门控失败、代码生成或合并失败仍报告错误。语法检查被配置关闭时，结果明确标为 `disabled`，不会计为通过。
+分块生成与拼装完成不等于仿真通过。`--generate` 在统一验证/debug 前停止；完整流程中的编译错误和功能 mismatch 由配置的 debug 后端处理。功能结果查看 `generate/metadata/stage6_merge.json` 的 `system_debug` 和实验框架的最终独立复验结果。
 
 后续运行原命令会重新检查模块，给未通过模块新一轮现有修复预算，然后进入系统 debug。来源及内容指纹完全匹配的已有模块可以直接进入修复，无需重新合并；修改规格、规划、合同或代码仍会触发现有缓存失效规则。`--generate` 不启动系统 debug，也不会将历史系统 debug 结果显示为本次结果。
 
@@ -472,96 +540,38 @@ python main.py \
 
 ## 输出与恢复
 
-新运行使用按阶段组织的布局。以 `aes_cipher_system_hard` 为例：
+当前版本的主要文件：
 
 ```text
-rtl_outputs/aes_cipher_system_hard/
-├── run.json                         # 布局版本、任务与留存策略
-├── run.log                          # 运行进度和诊断摘要
-├── plan/
-│   ├── stage1/contracts.json        # 规格事实与顶层接口
-│   ├── stage2/                      # 责任分解、候选架构与模块切片
-│   ├── stage3/
-│   │   ├── module_skeletons.json
-│   │   └── modules/<module>/        # skeleton.md、skeleton.json、spec_context.json
-│   ├── stage4/
-│   │   ├── module_plans.json
-│   │   ├── spec_blocks.json
-│   │   ├── planning_gate_report.json
-│   │   └── modules/<module>/        # plan.json、spec_refs.json
-│   ├── state/                      # 检索缓存和规划 KG 检查点
-│   └── traces/                     # 请求与格式修复诊断
-├── generate/
-│   ├── rtl/                        # 最终 RTL 与必要的 HDL 头文件
-│   ├── fragments/                  # Stage5 HDL 片段
-│   ├── metadata/                   # Stage5/6 清单、契约、宏清单与合并报告
-│   ├── state/                      # 恢复检查点、不可变版本与合并输入指纹
-│   └── traces/                     # 合并过程诊断
-└── debug/
-    ├── modules/<module>/           # 模块语法修复与仿真
-    ├── system/<top>/               # 系统仿真、候选与调试会话
-    ├── memory/                     # RTL 修复经验
-    └── state/                      # 修复来源与接受记录
+<case>/
+├── plan/sources/                    # 原文、图片与唯一定位索引
+├── plan/stage1/requirements.json
+├── plan/stage2/architecture.json
+├── plan/stage3/modules/<module>/    # skeleton.json、signal_index.json
+├── plan/stage4/modules/<module>/tasks.json  # 只有块引用和顺序
+├── plan/state/execution/            # 请求、候选与累计预算
+├── plan/state/planning_version.json
+├── plan/state/request_usage.jsonl   # 实际 API usage
+├── plan/payload_usage.jsonl         # 初始/纠错输入输出字符计数
+├── plan/metrics.json
+├── generate/fragments/<module>/     # 分块代码与恢复状态
+├── generate/rtl/                    # 当前 RTL，包含接受的修复
+├── generate/metadata/static/        # 实际 AST
+├── generate/metadata/stage6_merge.json
+├── generate/state/assembled/        # 已转交验证/debug 的标记
+└── debug/                          # 统一验证、波形与 debug 会话
 ```
 
-Python 接口中，`PlannerRunner.output_root` 指向案例根目录；阶段文件路径统一由 `ArtifactLayout(case_root)` 提供。
+`PlannerRunner.run(task, end_stage="stage4")` 停在规划之后；`end_stage="stage6", run_system_debug=False` 生成完整 RTL 后停止。继续使用 `resume=True`；恢复不会把修复后的 RTL 覆盖成旧片段。模型、原始输入、流程或规划实现指纹不兼容时拒绝复用，不清空已耗预算。超时、编译环境或必需 KG 故障与功能失败分别记录。
 
-程序调用可用 `runner.run(task, end_stage="stage4")` 停在规划门控后，或用 `runner.run(task, end_stage="stage6", run_system_debug=False)` 停在模块语法处理后。`run_system_debug` 默认 `True`，保持完整流程；续跑仍使用 `resume=True`，停止目标不参与规划和代码内容指纹。
-
-交付代码位于 `generate/rtl/`；接受的修复也发布到这里。`rtl/` 和 `fragments/` 只保存 HDL 文件，契约、指纹与检查点分别存入 `metadata/`、`state/`。产物清单中的内部文件路径相对案例根目录保存。
-
-留存策略由配置控制：
-
-```yaml
-rtl_module_planner:
-  artifacts:
-    retention: compact   # compact | full
-```
-
-默认 `compact` 保留权威规划、规划门控、当前生成、恢复与修复回滚依据；阶段结果落盘后清理成功请求的临时响应、已完成的格式修复草稿、无引用的生成版本和合并过程。失败请求保留最近一次诊断，未完成请求继续保留。`full` 额外保留完整提示词、响应、合并过程和之前的仿真材料。合并报告与全局宏清单在两种模式下都只写一份。
-
-恢复时保留整个案例目录，并用同一命令附加 `--resume`；缓存仍核验实际内容与来源，切换留存策略不会改变生成语义。排查问题时优先查看 `run.log`、`plan/stage4/planning_gate_report.json` 和 `debug/`。CLI 默认按案例写入 `run.log`，批量运行不创建 `_temp/.zerorepo`；仍可显式传入 `--log-file` 增加指定位置的运行日志。
-
-请求大小与重复上下文排查见[上下文审计与优化记录](docs/context_efficiency_audit.md)。`plan/state/request_usage.jsonl` 的新请求记录包含提示词分项及结构化上下文分项的字符数；`scripts/audit_planning_context.py` 可对已完成的规划做不调用 API 的同输入回放比较。
-
-需要检查 Stage5 不可变版本时，可运行 `python scripts/recover_planner_stage5.py --output-root <案例根目录> --module <模块名>`；默认只检查，增加 `--apply` 才恢复片段和契约。恢复后的正常运行仍需通过 `--resume` 的当前来源校验。
-
-已有案例不会迁移或清理，旧布局不会进入新布局的恢复路径。仓库根目录的 `.zerorepo/` 仍是本机 Python 环境，不属于案例输出目录。
-
-### 规划请求监督与局部恢复
-
-Stage1、Stage2、Stage3 共用持久化 JSON 节点循环：准备上下文 → 请求 → 结构与领域校验 → 保存候选和反馈 → 修正或提交。Stage4 不再产生模型请求。三种架构候选、双轮排序和分歧裁定仍由原有选择流程执行。
-
-`RequestExecutor` 是唯一传输监督层。默认生成请求总预算 600 秒、首正文等待 240 秒；Stage3 单独使用 1200/480 秒及 900 秒推理等待。正文/推理空闲上限 120 秒；传输重试及退避共用原截止时间。鉴权、配置错误直接失败。工作台只订阅规划事件，不改变提示词、超时、重试或模型输出。
-
-```yaml
-rtl_module_planner:
-  execution_policy:
-    node_timeout_seconds: 1800
-    max_api_attempts: 10
-    max_prompt_chars: 256000
-```
-
-节点不再叠加 Stage3 固定三次内容尝试。连续两次候选及错误集合均无变化时返回 `needs_repair` 并停止当前运行；预算耗尽明确报错。`--resume` 为未完成节点分配本轮预算，保留累计消耗；先重验保存的候选和待提交响应，再请求剩余修正。非法实体替换与截断响应不能覆盖候选。`--force-rebuild` 不读取旧检查点。
-
-所有新来源引用使用 `EV_...`，目录位于 `plan/state/evidence_registry.json`。模型选择证据 ID，程序核验并展开原文、段落、行号和文件哈希。Stage3 义务仅能引用父 RU 或合法适用约束绑定的证据。缺少绑定时可显式请求一次来源补充；程序仅追加已验证关联，重验责任表和模块切片，不改变行为、所有权、划分或义务。补充后保存的新指纹仍可恢复当前候选。
-
-修复返回同一 JSON schema 的指定完整实体，例如 `{"behavioral_obligations":[{...}]}`，不使用 Markdown 围栏修复或通用字段路径补丁。Stage4 从义务映射组装责任、状态契约及任务依赖，按证据映射选择全部对应规格块；声明和实例任务分别补充接口/状态及边界证据。没有合法映射时明确失败，不将全部规格分配给每个任务作为降级。
-
-完整契约不受简短 `constraints` 三条限制；新任务的 `description` 取结构块 `purpose`，`constraints` 默认为空。Stage5、Stage6 读取骨架 JSON，Stage5 提示词和缓存来源包含任务义务与契约。
-
-`plan/state/request_usage.jsonl` 与 `plan/metrics.json` 保存实际请求、重试、修复、耗时、字符量及服务端 usage。缺失 token 用量标记为未知；缓存与推理 token 不额外重复累计到总量，不用字符数估算 token 或费用。`compact` 保留未完成节点及恢复数据，成功提交后才清理临时诊断；`full` 额外保存请求与响应过程。
-
-真实模型验收入口（使用当前配置，输出至独立目录）：
+新版实验仍使用 `resume --batch ...` 和 `watch --batch ...`，汇总包含 `planning_version`。历史 ZeroRepo 批次须使用冻结入口：
 
 ```bash
-python scripts/accept_planning.py aes --root rtl_outputs/_acceptance/current
-python scripts/accept_planning.py e203 --root rtl_outputs/_acceptance/current
-# 中断后对同一目录显式续跑
-python scripts/accept_planning.py aes --root rtl_outputs/_acceptance/current --resume
+.legacy_runtimes/pre_compact_20261121T114921Z/resume.sh \
+  --batch rtl_experiments/_batches/<旧批次ID> --dry-run
 ```
 
-验收通过时还会重新运行一次规划，验证有效产物无需新 API 请求。离线历史响应回放可使用 `scripts/replay_planning.py`，它不会成为正常恢复路径，也不能替代真实模型验收。执行原理见 [规划执行与恢复](docs/planner_local_repair.md)，本次状态见 [验收报告](docs/planning_json_acceptance.md)。
+检查续跑列表后，去掉 `--dry-run` 才恢复。入口使用旧批次的原配置与旧代码；凭据从当前配置读取，不存入快照。详细规则见 [恢复说明](docs/compact-planning.md#历史批次续跑)。
 
 ## 代码目录
 
@@ -571,7 +581,7 @@ python scripts/accept_planning.py aes --root rtl_outputs/_acceptance/current --r
 | `configs/` | 模型、规划、KG、调试和通用流程配置 |
 | `rtl_dataset/` | Markdown 规格及部分配套测试 |
 | `rtl_outputs/` | 各案例的原始运行输出 |
-| `zerorepo/rtl_impl/module_planner/` | Stage1—Stage6 编排、agents、schemas 和 prompts |
+| `zerorepo/rtl_impl/module_planner/` | Stage1—Stage6 编排、精简 agents/schemas、工具与检查点 |
 | `zerorepo/rtl_impl/retrieval_agent/` | 模块、代码块和合并阶段的规格检索 |
 | `zerorepo/rtl_impl/kg_agent/`、`rtl_kg/` | 规划语义图、RTL 结构解析和 Neo4j 集成 |
 | `zerorepo/rtl_impl/debug_agent/`、`repo_react/`、`codex_debug/` | 检查、仿真适配和调试后端 |
@@ -603,7 +613,7 @@ python -m pytest \
   tests/test_codex_memory_adapter.py -q
 ```
 
-这组测试使用受控输入或模型替身，不代替真实模型、Neo4j 和 HDL 系统验证。更多 planner 测试位于 `tests/test_rtl_module_planner.py`、`tests/test_planner_resume_sources.py` 等文件。
+这组测试使用受控输入或模型替身，不代替真实模型、Neo4j 和 HDL 系统验证。精简流程测试位于 `tests/test_compact_planning.py`；旧协议测试存于 `tests/legacy_planning/`，仅配合冻结旧版运行。
 
 ## 常见问题
 

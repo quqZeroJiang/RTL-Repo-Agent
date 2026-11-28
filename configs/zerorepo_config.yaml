@@ -54,14 +54,13 @@ impl_level:
 # ============================================================================
 rtl_kg:
   # External service boundary:
-  # - Start Neo4j outside ZeroRepo (for example with /home/mokita/RTL-Agent/docker-compose.dev.yml
-  #   under the RTL-Agent conda environment).
+  # - Start Neo4j outside ZeroRepo (for example with zerorepo/rtl_impl/rtl_kg/docker-compose.dev.yml
+  #   using Docker Compose).
   # - ZeroRepo does NOT start Docker/Neo4j for you.
   # - Once enabled, ZeroRepo connects to the running service, writes KG snapshots at fixed pipeline
   #   stages, and exposes read-only Cypher query capability to RTL agents.
   enabled: true
   mode: "required"
-  rtl_agent_root: "/home/mokita/RTL-Agent/RTL-Fix-Agent/knowledge_graph"
   batch_size: 2000
   default_query_limit: 25
   max_query_rows: 100
@@ -79,9 +78,6 @@ rtl_module_planner:
   retrieval_limits:
     max_chunks: 24
     chunk_chars: 6000
-    candidate_chars: 48000
-    fact_chars: 8000
-    prompt_chars: 64000
   request_policy:
     retrieval:
       total_timeout_seconds: 180
@@ -104,15 +100,24 @@ rtl_module_planner:
         first_content_timeout_seconds: 480
         reasoning_timeout_seconds: 900
       stage5_codegen:
-        first_content_timeout_seconds: 240
-        retry_first_content_timeout: true
+        max_tokens: 65536
+        total_timeout_seconds: 900
+        first_content_timeout_seconds: 600
+        reasoning_timeout_seconds: 600
+        retry_first_content_timeout: false
+        retry_idle_timeout: false
+      stage6_merge:
+        max_tokens: 24576
+        total_timeout_seconds: 360
+        reasoning_timeout_seconds: 240
+        max_retries: 0
+        retry_first_content_timeout: false
+        retry_idle_timeout: false
+  # Shared declarations + reads/writes and AST checks are built into planning_compact_v1.
   execution_policy:
     node_timeout_seconds: 1800
     max_api_attempts: 10
     max_prompt_chars: 256000
-  temporal_planning:
-    # Enabled by default in code; set false only for baseline/ablation runs.
-    enabled: true
 
 # ============================================================================
 # RTL Debug Configuration

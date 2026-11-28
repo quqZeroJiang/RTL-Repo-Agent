@@ -38,45 +38,28 @@ def test_public_report_is_separated_after_literal_escape_repair():
     assert json.loads(cleaned) == payload == {'fact_ledger': {'anchor': r'$i \in \{0,1\}$'}}
 
 
-def test_fact_round_accepts_formula_output_without_another_model_request():
-    from zerorepo.rtl_impl.module_planner.agents.stage1_agent import Stage1Agent, _FactRoundPayload
-    from zerorepo.rtl_impl.module_planner.utils.llm_client import PlannerLLMClient
+def test_fact_round_accepts_formula_output_without_another_model_request(tmp_path):
+    from test_compact_planning import task_and_runner
     calls = []
-    raw = r'{"fact_ledger":{"source_files":["aes.md"],"facts":[{"module":"aes_cipher_top","category":"datapath","text_grounding":[{"source_md_file":"aes.md","start_line_anchor":"$i \in \{0,1,2,3\}$"}]}]}}'
-
     def backend(**kwargs):
         calls.append(kwargs)
-        return raw
-
-    agent = Stage1Agent(PlannerLLMClient(backend=backend))
-    payload = agent._invoke_with_repair('Extract AES facts', [], {}, {},
-        output_model=_FactRoundPayload,
-        quality_validator=lambda artifact: agent._validate_round_payload('facts', artifact))
+        return r'{"requirements":[{"text":"$i \in \{0,1,2,3\}$", "source_refs":["S1"]}]}'
+    task, runner = task_and_runner(tmp_path, backend)
+    payload = runner.run(task, end_stage='stage1')
     assert len(calls) == 1
-    assert payload.fact_ledger.facts[0].text_grounding[0].start_line_anchor == r'$i \in \{0,1,2,3\}$'
+    assert payload[0].text == r'$i \in \{0,1,2,3\}$'
 
 
 def test_exhausted_parse_attempt_does_not_promise_another_retry(tmp_path):
-    from pydantic import BaseModel
-    from zerorepo.rtl_impl.module_planner.agents.base import BaseStageAgent, StageGenerationError
-    from zerorepo.rtl_impl.module_planner.utils.llm_client import PlannerLLMClient
-    from zerorepo.rtl_impl.process_observer import observe
-    from zerorepo.rtl_impl.process_events import JsonlProcessEventSink
-
-    class Output(BaseModel):
-        module: str
-
-    class Stage(BaseStageAgent):
-        stage_name = 'stage1_contracts'
-        output_model = Output
-        max_parse_attempts = 2
-
-    sink = JsonlProcessEventSink(tmp_path / 'events.jsonl', 'parse-failure')
-    stage = Stage(PlannerLLMClient(backend=lambda **kwargs: '{"module": ???}'))
-    with observe(sink, 'spec'), pytest.raises(StageGenerationError):
-        stage._invoke_with_repair('Read module', [], {}, {})
-    failures = [json.loads(line) for line in sink.path.read_text().splitlines() if json.loads(line)['event_type'] == 'finding.created']
-    assert len(failures) == 2
-    assert '请求修正' in failures[0]['result_summary']
-    assert '本轮停止' in failures[-1]['result_summary']
-    assert '请求修正' not in failures[-1]['result_summary']
+    from test_compact_planning import task_and_runner
+    from zerorepo.rtl_impl.module_planner.utils.execution import PlanningBudgetExceeded
+    calls = []
+    def backend(**kwargs):
+        calls.append(kwargs)
+        return '{"requirements": ???}'
+    task, runner = task_and_runner(tmp_path, backend)
+    runner.llm_client.executor.max_attempts = 2
+    with pytest.raises(PlanningBudgetExceeded):runner.run(task, end_stage='stage1')
+    assert len(calls) == 2
+    with pytest.raises(PlanningBudgetExceeded):runner.run(task, resume=True, end_stage='stage1')
+    assert len(calls) == 2

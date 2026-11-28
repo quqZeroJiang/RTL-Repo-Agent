@@ -1,0 +1,89 @@
+--- official-resources
++++ cordic_testbench.sv
+@@ -10,8 +10,9 @@
+     make sure you have the `include path set correctly for your
+     environment.
+ */
+-`include "cordic.v"
++// DUT sources are compiled separately; configuration is supplied with -D.
+ module tb ();
++  __chipverilog_tb_time test_time();
+ 
+   wire [`XY_BITS:0]    x_o,y_o;
+   wire [`THETA_BITS:0] theta_o;
+@@ -20,7 +21,7 @@
+   reg  clock,reset;
+   reg init;
+   
+-cordic UUT (.clk(clock),.rst(reset),
++cordic dut (.clk(clock),.rst(reset),
+ `ifdef ITERATE
+          .init(init),
+ `endif
+@@ -63,10 +64,8 @@
+       ry = ry / 32768; //65535;
+       if (lx > x[j]) ex = lx - x[j]; else ex = x[j] - lx;
+       if (ly > y[j]) ey = ly - y[j]; else ey = y[j] - ly;
+-      if (ex > 10 || ey > 10)
+-        $display("Angle: %d  sin = %f  cos = %f        errors %d %d",j,ry,rx,ey,ex);    
+-      else
+-        $display("Angle: %d  sin = %f  cos = %f",j,ry,rx);    
++      record_check("original_cos","x_o",lx,x[j],64'h1ffff,10,!(ex > 10));
++      record_check("original_sin","y_o",ly,y[j],64'h1ffff,10,!(ey > 10));
+     end
+   endtask
+   
+@@ -249,6 +248,51 @@
+   end
+   for(i=0;i<16;i=i+1)  // dump a few extra clock just for grins
+     #1 clock <= ~clock;
+-end
+-
++  finish_run();
++end
++
++
++// Diagnostic instrumentation: no delays in either comparison task.
++reg [63:0] observed_value_dut=0, observed_value_ref=0;
++integer checks_done=0, failures=0, timing_checks_done=0, timing_failures=0;
++task automatic record_check(input string id, input string signal_name,
++    input [63:0] actual, expected_value, mask, input integer tolerance,
++    input passed);
++begin
++    checks_done=checks_done+1;
++    observed_value_dut=actual & mask; observed_value_ref=expected_value & mask;
++    $display("CORDIC_OBSERVATION {\"check_index\":%0d,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\"}", checks_done,id,signal_name,test_time.ticks(),actual,expected_value);
++    if (passed !== 1'b1 || (^actual === 1'bx)) begin
++        failures=failures+1;
++        $display("CORDIC_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"%s\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"%016h\",\"tolerance\":%0d}",checks_done,id,signal_name,test_time.ticks(),actual,expected_value,mask,tolerance);
++    end
++    $display("CORDIC_CHECK_DONE %0d",checks_done);
++end
++endtask
++task automatic record_timing(input string id, input [63:0] elapsed_ps, minimum_ps);
++begin
++    timing_checks_done=timing_checks_done+1;
++    observed_value_dut=elapsed_ps; observed_value_ref=minimum_ps;
++    $display("CORDIC_TIMING_OBSERVATION {\"check_id\":\"%s\",\"time_tick\":%0d,\"elapsed_ps\":%0d,\"minimum_ps\":%0d}",id,test_time.ticks(),elapsed_ps,minimum_ps);
++    if (elapsed_ps < minimum_ps) begin
++        failures=failures+1; timing_failures=timing_failures+1;
++        $display("CORDIC_FAILURE {\"check_index\":%0d,\"case_id\":1,\"check_id\":\"%s\",\"signal\":\"serial_timing\",\"time_tick\":%0d,\"actual\":\"%016h\",\"expected\":\"%016h\",\"mask\":\"ffffffffffffffff\",\"tolerance\":0,\"comparison\":\"minimum_interval_ps\"}",checks_done,id,test_time.ticks(),elapsed_ps,minimum_ps);
++    end
++end
++endtask
++task automatic finish_run;
++begin
++    $display("CORDIC_SUMMARY {\"checks\":%0d,\"failures\":%0d,\"timing_checks\":%0d,\"timing_failures\":%0d}",checks_done,failures,timing_checks_done,timing_failures);
++    if(checks_done==182 && failures==0) $display("CORDIC_TEST_PASS");
++    $finish;
++end
++endtask
++initial begin $dumpfile("wave.vcd"); $dumpvars(0,tb); end
++initial begin #10000; $display("CORDIC_INPUT_ERROR watchdog"); $finish; end
+ endmodule
++
++module __chipverilog_tb_time;
++    timeunit 1ps;
++    timeprecision 1ps;
++    function automatic time ticks(); ticks=$time; endfunction
++endmodule

@@ -90,6 +90,109 @@ def batch(sandbox):
     return next((sandbox["output"] / "_batches").iterdir())
 
 
+def interrupted_zerorepo_batch(sandbox, repeats=1):
+    """A real scheduler/worker test whose main.py entry uses a free local stub."""
+    from zerorepo.experiments.runner import create_batch
+    launcher = sandbox["root"] / "python_stub"
+    launcher.write_text(f'''#!{sys.executable}
+import os, sys
+from pathlib import Path
+if len(sys.argv)>1 and Path(sys.argv[1]).name=='main.py':
+    assert '--resume' in sys.argv
+    workspace=Path(sys.argv[sys.argv.index('--rtl-output-dir')+1])
+    assert (workspace/'plan/sentinel').read_text()=='saved planning'
+    (workspace/'plan/sentinel').write_text('continued planning')
+    rtl=workspace/'generate/rtl'
+    rtl.mkdir(parents=True,exist_ok=True)
+    (rtl/'dut.v').write_text('module dut; endmodule // PASS')
+else:
+    os.execv({sys.executable!r},[{sys.executable!r},*sys.argv[1:]])
+''')
+    launcher.chmod(0o755)
+    config = deepcopy(sandbox["config"])
+    config["experiments"]["python"] = str(launcher)
+    sandbox["path"].write_text(yaml.safe_dump(config))
+    config = load_config(sandbox["path"])
+    tasks = {"good": discover_tasks(sandbox["dataset"])["good"]}
+    report = preflight(config, tasks, ["zerorepo"])
+    directory, _ = create_batch(sandbox["path"], config, tasks, ["zerorepo"], repeats, 3,
+        sandbox["output"], report, .05, 1800, None)
+    manifest = read_json(directory / "manifest.json")
+    for record in manifest["runs"]:
+        attempt = Path(record["directory"])
+        (attempt / "workspace/plan").mkdir()
+        (attempt / "workspace/plan/sentinel").write_text("saved planning")
+        state = read_json(attempt / "experiment.json")
+        state["execution_status"] = "interrupted"
+        atomic_json(attempt / "experiment.json", state)
+    return directory, config
+
+
+def test_resume_continues_three_runs_with_new_budgets_and_preserves_history(sandbox):
+    directory, config = interrupted_zerorepo_batch(sandbox, repeats=3)
+    original = read_json(directory / "manifest.json")
+    frozen = (directory / "config.yaml").read_bytes()
+    states = [read_json(Path(r["directory"]) / "experiment.json") for r in original["runs"]]
+    config["rtl_module_planner"] = {"generation_contracts": {"fragment_repair_attempts": 1}}
+    sandbox["path"].write_text(yaml.safe_dump(config))
+    argv = [sys.executable, str(SCRIPT), "resume", "--checkpoint", "--batch", str(directory)]
+    preview = run([*argv, "--dry-run"])
+    assert preview.returncode == 0, preview.stdout + preview.stderr
+    assert len(json.loads(preview.stdout)["runs"]) == 3
+    assert read_json(directory / "manifest.json") == original
+    assert not list(directory.glob("config_resume_*.yaml"))
+    result = run(argv)
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest, latest = batch_states(directory)
+    assert manifest["concurrency_per_task"] == 3
+    assert all(s["evaluation_status"] == "pass" and s["attempt"] == 2 for s in latest)
+    assert (directory / "config.yaml").read_bytes() == frozen
+    for old, state in zip(states, latest):
+        previous, attempt = Path(old["directory"]), Path(state["directory"])
+        assert read_json(previous / "experiment.json") == old
+        assert (previous / "workspace/plan/sentinel").read_text() == "saved planning"
+        assert (attempt / "workspace/plan/sentinel").read_text() == "continued planning"
+        assert state["resume_from"] == str(previous)
+        assert state["command"][-1] == "--resume"
+        assert state["resume_spec_path"].startswith(str(previous / "input"))
+        assert str(attempt / "workspace") in state["command"]
+        assert state["config_fingerprint"] == config_fingerprint(load_config(sandbox["path"]))
+        assert "test-only-credential" not in Path(state["config"]).read_text()
+
+
+@pytest.mark.parametrize("field,value", [("model", "different"), ("temperature", .2), ("max_tokens", 123)])
+def test_resume_rejects_model_parameter_changes_before_creating_attempt(sandbox, field, value):
+    directory, config = interrupted_zerorepo_batch(sandbox)
+    manifest = read_json(directory / "manifest.json")
+    config["llm"][field] = value
+    sandbox["path"].write_text(yaml.safe_dump(config))
+    result = run([sys.executable, str(SCRIPT), "resume", "--checkpoint", "--batch", str(directory), "--dry-run"])
+    assert result.returncode == 2 and "same model" in result.stderr
+    assert read_json(directory / "manifest.json") == manifest
+
+
+def test_resume_rejects_modified_input_snapshot(sandbox):
+    directory, _ = interrupted_zerorepo_batch(sandbox)
+    manifest = read_json(directory / "manifest.json")
+    original = Path(manifest["runs"][0]["directory"])
+    (original / "input/rtl_dataset/good/spec.md").write_text("different input")
+    result = run([sys.executable, str(SCRIPT), "resume", "--checkpoint", "--batch", str(directory), "--dry-run"])
+    assert result.returncode == 2 and "input snapshot changed" in result.stderr
+    assert len(read_json(directory / "manifest.json")["runs"][0]["attempts"]) == 1
+
+
+def test_resume_rejects_live_agent_even_when_state_says_interrupted(sandbox):
+    directory, _ = interrupted_zerorepo_batch(sandbox)
+    manifest = read_json(directory / "manifest.json")
+    path = Path(manifest["runs"][0]["directory"]) / "experiment.json"
+    state = read_json(path)
+    state["agent_identity"] = process_identity()
+    atomic_json(path, state)
+    result = run([sys.executable, str(SCRIPT), "resume", "--checkpoint", "--batch", str(directory), "--dry-run"])
+    assert result.returncode == 2 and "live experiment processes" in result.stderr
+    assert read_json(directory / "manifest.json") == manifest
+
+
 def until(predicate, timeout=60):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -119,8 +222,21 @@ def test_discovery_and_nonmutating_dry_run(sandbox, capsys):
 
 
 def test_real_scheduler_isolation_per_task_concurrency_and_verdict(sandbox):
-    result = run(command(sandbox, "--tasks", "good", "bad", "--agents", "fake_a", "fake_b",
-                         "--repeats", "2", "--concurrency-per-task", "2"))
+    # Hold the first wave until all four permitted workers have entered the
+    # fake agent. A 150ms task is too short to prove overlap under cold imports.
+    gate = sandbox['root'] / 'concurrency_gate'
+    for name in ('fake_a', 'fake_b'):
+        sandbox['config']['experiments']['agents'][name]['env']['GATE'] = str(gate)
+    sandbox['path'].write_text(yaml.safe_dump(sandbox['config']))
+    process = subprocess.Popen(command(sandbox, '--tasks', 'good', 'bad', '--agents', 'fake_a', 'fake_b',
+        '--repeats', '2', '--concurrency-per-task', '2'), cwd=ROOT,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        until(lambda: sandbox['events'].is_file() and sandbox['events'].read_text().count('"event": "start"') >= 4)
+    finally:
+        gate.touch()
+        stdout, stderr = process.communicate(timeout=120)
+    result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
     assert result.returncode == 1, result.stderr + result.stdout
     directory = batch(sandbox)
     manifest, states = batch_states(directory)
@@ -245,6 +361,7 @@ def test_model_slugs_credentials_and_pid_reuse():
 @pytest.mark.parametrize("agent", ["zerorepo", "codex", "claude_code"])
 def test_native_adapters_shared_model_private_config_and_prompt(sandbox, agent, monkeypatch):
     config = load_config(sandbox["path"])
+    config.setdefault("rtl_debug", {})["max_trials"] = 30
     config["llm"].update(model="deepseek-flash", base_url="https://api.deepseek.com")
     directory = sandbox["root"] / agent
     for folder in ("workspace/rtl", "runtime", "input/rtl_dataset/good/verify_test", "logs"):
@@ -261,6 +378,7 @@ def test_native_adapters_shared_model_private_config_and_prompt(sandbox, agent, 
     assert "test-only-credential" not in (directory / "runtime/config.yaml").read_text()
     prompt = (directory / "prompt.txt").read_text()
     assert "30 轮" in prompt and str(directory / "workspace/rtl") in prompt
+    assert yaml.safe_load((directory / "runtime/config.yaml").read_text())["rtl_debug"]["max_trials"] == 30
     assert "process.md" in prompt and "SystemVerilog" in prompt
     if agent == "codex":
         settings = tomllib.loads((directory / "runtime/codex_home/config.toml").read_text())
@@ -430,6 +548,7 @@ def test_neo4j_preflight_uses_resolved_password_and_only_read_query(sandbox, mon
             pass
         def run(self, query):
             assert str(query) == "RETURN 1 AS ok"
+            assert query.timeout == 30
             calls.append("query")
             return self
         def single(self):
@@ -470,6 +589,50 @@ def test_neo4j_auth_error_blocks_only_required_mode_and_redacts_password(monkeyp
     assert "user/password" in str(report)
 
 
+@pytest.mark.parametrize('phase', ['connect', 'query'])
+def test_neo4j_preflight_reconnects_after_transient_session_errors(monkeypatch, phase):
+    from neo4j import GraphDatabase
+    from neo4j.exceptions import SessionExpired
+    calls, sleeps = [], []
+    class Driver:
+        def __enter__(self):return self
+        def __exit__(self, *_):pass
+        def verify_connectivity(self):
+            if phase == 'connect' and len(calls) < 3:raise SessionExpired('temporary disconnect')
+        def session(self):return self
+        def run(self, query):
+            assert str(query) == 'RETURN 1 AS ok'
+            if phase == 'query' and len(calls) < 3:raise SessionExpired('temporary disconnect')
+            return self
+        def single(self):return {'ok': 1}
+    def driver(*a, **k):
+        calls.append(1)
+        return Driver()
+    monkeypatch.setattr(GraphDatabase, 'driver', driver)
+    monkeypatch.setattr('zerorepo.experiments.config.time.sleep', sleeps.append)
+    report = check_neo4j({'rtl_kg': {'enabled': True}})
+    assert report['status'] == 'ready' and not report['errors']
+    assert len(calls) == 3 and sleeps == [1, 2]
+
+
+@pytest.mark.parametrize('mode', ['required', 'optional'])
+def test_neo4j_preflight_stops_after_three_connection_failures(monkeypatch, mode):
+    from neo4j import GraphDatabase
+    from neo4j.exceptions import ServiceUnavailable
+    calls, sleeps = [], []
+    def driver(*a, **k):
+        calls.append(1)
+        raise ServiceUnavailable('unavailable test-only-db-password')
+    monkeypatch.setattr(GraphDatabase, 'driver', driver)
+    monkeypatch.setattr('zerorepo.experiments.config.time.sleep', sleeps.append)
+    report = check_neo4j({'rtl_kg': {'enabled': True, 'mode': mode,
+        'neo4j': {'password': 'test-only-db-password'}}})
+    assert report['status'] == 'unavailable'
+    assert bool(report['errors']) == (mode == 'required')
+    assert len(calls) == 3 and sleeps == [1, 2]
+    assert 'test-only-db-password' not in json.dumps(report)
+
+
 def test_startup_failure_shows_cause_and_does_not_count_as_functional_failure(sandbox):
     program = sandbox["root"] / "startup_failure.py"
     program.write_text("import sys\nprint('[ERROR] RTL KG initialization failed: simulated Neo4j unavailable; test-only-credential', file=sys.stderr)\nsys.exit(1)\n")
@@ -484,3 +647,34 @@ def test_startup_failure_shows_cause_and_does_not_count_as_functional_failure(sa
     assert states[0]["evaluation_status"] == "not_run"
     assert states[0]["failure_phase"] == "startup"
     assert not (Path(states[0]["directory"]) / "verification/final").exists()
+
+
+@pytest.mark.parametrize('mode,blocked', [('required', True), ('optional', False)])
+def test_neo4j_transaction_timeout_reports_readiness_instead_of_connection_failure(monkeypatch, mode, blocked):
+    from neo4j import GraphDatabase
+    from neo4j.exceptions import ClientError
+    calls = []
+    class Session:
+        def __enter__(self):return self
+        def __exit__(self, *_):pass
+        def run(self, query):
+            calls.append((str(query), query.timeout))
+            error = ClientError('Transaction timed out: test-only-db-password')
+            error._neo4j_code = 'Neo.ClientError.Transaction.TransactionTimedOutClientConfiguration'
+            raise error
+    class Driver:
+        def __enter__(self):return self
+        def __exit__(self, *_):pass
+        def verify_connectivity(self):calls.append('connected')
+        def session(self):return Session()
+    monkeypatch.setattr(GraphDatabase, 'driver', lambda *args, **kwargs: Driver())
+    config = {'rtl_kg': {'enabled': True, 'mode': mode,
+                         'neo4j': {'password': 'test-only-db-password'}}}
+    report = check_neo4j(config)
+    assert report['status'] == 'unavailable'
+    assert bool(report['errors']) == blocked
+    assert bool(report['warnings']) != blocked
+    message = str(report)
+    assert 'accepted the connection' in message and '30s transaction timeout' in message
+    assert 'uri is reachable' not in message and 'test-only-db-password' not in message
+    assert calls == ['connected', ('RETURN 1 AS ok', 30)]

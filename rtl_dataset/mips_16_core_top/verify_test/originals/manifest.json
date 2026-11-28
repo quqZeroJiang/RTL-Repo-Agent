@@ -1,0 +1,37 @@
+{
+  "baseline_kind": "mips16_external_adapter",
+  "patch_version": "official-tb-restore-v2",
+  "modifications": [
+    "Exception: retain the existing external-PC-cycle and corresponding software-result checks, not the original hierarchical state-printing bench.",
+    "Keep both original instruction images; retain the existing checking derivatives. No new extended programs are enabled."
+  ],
+  "sources": {
+    "mips_16_core_top_tb_0.v": {
+      "path": "Des/mips_16/mips_16_core_top/mips_16_core_top_tb_0.v",
+      "sha256": "f3c9339eaaa87fbe8840c9c0327f2723e3a37cbffca0c2e0ecac61216c3c4f51"
+    },
+    "test1.prog": {
+      "path": "Des/mips_16/mips_16_core_top/test1.prog",
+      "sha256": "c6359901b14efcbe6f05425dca6f54a9bee51dcb570e18d97a39180746c4822d"
+    },
+    "test2.prog": {
+      "path": "Des/mips_16/mips_16_core_top/test2.prog",
+      "sha256": "34688003f6b2a88be58653456932cf2ae0b6426d7299f04a4e3822b95915105b"
+    },
+    "test1.asm": {
+      "path": "Des/mips_16/mips_16_core_top/test1.asm",
+      "sha256": "0b8f47b9f5e5cbd823f4e4212cc932c3009c56fa75a1b0d0671ebb3da7172c1a"
+    },
+    "test2.asm": {
+      "path": "Des/mips_16/mips_16_core_top/test2.asm",
+      "sha256": "d608df798f3df24ff61c76f5c547d97b31bd3c6b43414e958daab60703da9331"
+    }
+  },
+  "resources": {
+    "originals/mips_16_core_top_tb_0.v": "f3c9339eaaa87fbe8840c9c0327f2723e3a37cbffca0c2e0ecac61216c3c4f51",
+    "originals/test1.asm": "0b8f47b9f5e5cbd823f4e4212cc932c3009c56fa75a1b0d0671ebb3da7172c1a",
+    "originals/test1.prog": "c6359901b14efcbe6f05425dca6f54a9bee51dcb570e18d97a39180746c4822d",
+    "originals/test2.asm": "d608df798f3df24ff61c76f5c547d97b31bd3c6b43414e958daab60703da9331",
+    "originals/test2.prog": "34688003f6b2a88be58653456932cf2ae0b6426d7299f04a4e3822b95915105b"
+  }
+}

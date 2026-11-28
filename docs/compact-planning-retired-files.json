@@ -1,0 +1,256 @@
+{
+  "planning_version": "planning_compact_v1",
+  "retired_runtime_files": [
+    "zerorepo/rtl_impl/module_planner/agents/stage1_temporal_agent.py",
+    "zerorepo/rtl_impl/module_planner/agents/stage2_temporal_contract_agent.py",
+    "zerorepo/rtl_impl/module_planner/agents/stage3_timing_binding_agent.py",
+    "zerorepo/rtl_impl/module_planner/agents/stage4_agent.py",
+    "zerorepo/rtl_impl/module_planner/agents/stage4_spec_blocks_agent.py",
+    "zerorepo/rtl_impl/module_planner/agents/stage6_semantic_merge.py",
+    "zerorepo/rtl_impl/module_planner/compat.py",
+    "zerorepo/rtl_impl/module_planner/module_organizer.py",
+    "zerorepo/rtl_impl/module_planner/prompts/__init__.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage1_ingest_extract.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage1_temporal_extract.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage2_decomposition.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage2_repo_skeleton.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage2_temporal_contract.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage3_design.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage3_module_skeleton.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage3_module_synthesis.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage3_timing_binding.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage4_checklist_eval.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage4_critic.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage4_module_plan.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage4_pairwise_tiebreak.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage5_finalize.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage5_subtask_codegen.py",
+    "zerorepo/rtl_impl/module_planner/prompts/stage6_merge.py",
+    "zerorepo/rtl_impl/module_planner/schemas/artifacts.py",
+    "zerorepo/rtl_impl/module_planner/schemas/atoms.py",
+    "zerorepo/rtl_impl/module_planner/schemas/codegen_plan.py",
+    "zerorepo/rtl_impl/module_planner/schemas/contracts.py",
+    "zerorepo/rtl_impl/module_planner/schemas/generation_contracts.py",
+    "zerorepo/rtl_impl/module_planner/schemas/module_flow.py",
+    "zerorepo/rtl_impl/module_planner/schemas/module_plan.py",
+    "zerorepo/rtl_impl/module_planner/schemas/repo_skeleton.py",
+    "zerorepo/rtl_impl/module_planner/schemas/spec_blocks.py",
+    "zerorepo/rtl_impl/module_planner/schemas/stage2_decomposition.py",
+    "zerorepo/rtl_impl/module_planner/schemas/temporal.py",
+    "zerorepo/rtl_impl/module_planner/utils/codegen_repair.py",
+    "zerorepo/rtl_impl/module_planner/utils/contract_behavior.py",
+    "zerorepo/rtl_impl/module_planner/utils/contract_expectations.py",
+    "zerorepo/rtl_impl/module_planner/utils/contract_harness.py",
+    "zerorepo/rtl_impl/module_planner/utils/contract_refinement.py",
+    "zerorepo/rtl_impl/module_planner/utils/debug_generation.py",
+    "zerorepo/rtl_impl/module_planner/utils/entity_normalization.py",
+    "zerorepo/rtl_impl/module_planner/utils/explicit_boundaries.py",
+    "zerorepo/rtl_impl/module_planner/utils/generation_contracts.py",
+    "zerorepo/rtl_impl/module_planner/utils/image_loader.py",
+    "zerorepo/rtl_impl/module_planner/utils/lightweight_contracts.py",
+    "zerorepo/rtl_impl/module_planner/utils/md_loader.py",
+    "zerorepo/rtl_impl/module_planner/utils/planning_session.py",
+    "zerorepo/rtl_impl/module_planner/utils/skeleton_doc.py",
+    "zerorepo/rtl_impl/module_planner/utils/skeleton_repair.py",
+    "zerorepo/rtl_impl/module_planner/utils/spec_block_splitter.py",
+    "zerorepo/rtl_impl/module_planner/utils/stage5_sources.py",
+    "zerorepo/rtl_impl/module_planner/utils/temporal.py",
+    "zerorepo/rtl_impl/module_planner/utils/temporal_binding_checker.py",
+    "zerorepo/rtl_impl/module_planner/schemas/module_skeleton.py",
+    "zerorepo/rtl_impl/module_planner/schemas/planning.py",
+    "zerorepo/rtl_impl/module_planner/schemas/responsibility.py",
+    "zerorepo/rtl_impl/module_planner/schemas/skeleton_draft.py",
+    "zerorepo/rtl_impl/module_planner/utils/evidence.py",
+    "zerorepo/rtl_impl/module_planner/utils/responsibility_planning.py",
+    "zerorepo/rtl_impl/module_planner/utils/skeleton_json.py",
+    "zerorepo/rtl_impl/module_planner/utils/spec_mapping.py",
+    "zerorepo/rtl_impl/module_planner/utils/task_assembly.py"
+  ],
+  "frozen_runtime": ".legacy_runtimes/pre_compact_20261121T114921Z",
+  "retired_tests": [
+    {
+      "original": "tests/test_compact_rtl_context.py",
+      "archived": "tests/legacy_planning/legacy_compact_rtl_context.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_complete_interface_evidence.py",
+      "archived": "tests/legacy_planning/legacy_complete_interface_evidence.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_context_efficiency.py",
+      "archived": "tests/legacy_planning/legacy_context_efficiency.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_contract_expected_semantics.py",
+      "archived": "tests/legacy_planning/legacy_contract_expected_semantics.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_debug_generation_restore.py",
+      "archived": "tests/legacy_planning/legacy_debug_generation_restore.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_generation_contracts.py",
+      "archived": "tests/legacy_planning/legacy_generation_contracts.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_incremental_contract_refinement.py",
+      "archived": "tests/legacy_planning/legacy_incremental_contract_refinement.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_lightweight_generation.py",
+      "archived": "tests/legacy_planning/legacy_lightweight_generation.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_module_flow.py",
+      "archived": "tests/legacy_planning/legacy_module_flow.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_native_planning_loop.py",
+      "archived": "tests/legacy_planning/legacy_native_planning_loop.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_planner_local_repair.py",
+      "archived": "tests/legacy_planning/legacy_planner_local_repair.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_planner_resume_sources.py",
+      "archived": "tests/legacy_planning/legacy_planner_resume_sources.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_planning_harness.py",
+      "archived": "tests/legacy_planning/legacy_planning_harness.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_planning_kg.py",
+      "archived": "tests/legacy_planning/legacy_planning_kg.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_repair_prompt_budget.py",
+      "archived": "tests/legacy_planning/legacy_repair_prompt_budget.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_responsibility_refinement.py",
+      "archived": "tests/legacy_planning/legacy_responsibility_refinement.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_rtl_artifact_layout.py",
+      "archived": "tests/legacy_planning/legacy_rtl_artifact_layout.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_rtl_execution_targets.py",
+      "archived": "tests/legacy_planning/legacy_rtl_execution_targets.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_rtl_module_planner.py",
+      "archived": "tests/legacy_planning/legacy_rtl_module_planner.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_rtl_temporal_planning.py",
+      "archived": "tests/legacy_planning/legacy_rtl_temporal_planning.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage1_confirmed_target.py",
+      "archived": "tests/legacy_planning/legacy_stage1_confirmed_target.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage1_source_batches.py",
+      "archived": "tests/legacy_planning/legacy_stage1_source_batches.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage2_entity_repair.py",
+      "archived": "tests/legacy_planning/legacy_stage2_entity_repair.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage3_evidence_binding.py",
+      "archived": "tests/legacy_planning/legacy_stage3_evidence_binding.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage3_harness_recovery.py",
+      "archived": "tests/legacy_planning/legacy_stage3_harness_recovery.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage3_obligation_repair.py",
+      "archived": "tests/legacy_planning/legacy_stage3_obligation_repair.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage3_repair_progress.py",
+      "archived": "tests/legacy_planning/legacy_stage3_repair_progress.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage4_prompt_budget.py",
+      "archived": "tests/legacy_planning/legacy_stage4_prompt_budget.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage5_contract_repair.py",
+      "archived": "tests/legacy_planning/legacy_stage5_contract_repair.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage5_efficiency.py",
+      "archived": "tests/legacy_planning/legacy_stage5_efficiency.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage6_binding_migration.py",
+      "archived": "tests/legacy_planning/legacy_stage6_binding_migration.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage6_kg_child_context.py",
+      "archived": "tests/legacy_planning/legacy_stage6_kg_child_context.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage6_retrieval_fingerprints.py",
+      "archived": "tests/legacy_planning/legacy_stage6_retrieval_fingerprints.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage6_semantic_merge.py",
+      "archived": "tests/legacy_planning/legacy_stage6_semantic_merge.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    },
+    {
+      "original": "tests/test_stage6_syntax_repair.py",
+      "archived": "tests/legacy_planning/legacy_stage6_syntax_repair.py",
+      "replacement": "tests/test_compact_planning.py plus retained generic experiment/debug/request-budget tests"
+    }
+  ],
+  "ported_mixed_tests": [
+    "tests/test_realbench_experiments.py",
+    "tests/test_reasoning_request_budget.py",
+    "tests/test_llm_streaming.py",
+    "tests/test_planner_json_escapes.py",
+    "tests/test_repo_react_semantic_trace_tools.py",
+    "tests/test_retrieval_request_budget.py",
+    "tests/test_rtl_kg_text_fallback.py"
+  ]
+}

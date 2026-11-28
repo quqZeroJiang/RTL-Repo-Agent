@@ -91,18 +91,39 @@ def normalize_width(value: Any) -> str:
 
 
 def ansi_module_ports(module_frame: str) -> List[MarkdownPort]:
+    """Read header ports, hydrating legacy non-ANSI body declarations too."""
     # Preprocessor controls may appear between comma-separated ANSI declarations.
     # Removing directive-only lines preserves every declaration for the text parser.
     cleaned = "\n".join(
         line for line in str(module_frame or "").splitlines() if not line.strip().startswith("`")
     )
+    header_ports = extract_module_header_ports(cleaned)
+    # A non-ANSI header supplies names, with directions/widths in the body.
+    # Keep the header order and only hydrate its names; internal declarations
+    # must never become public ports. Strip comments before reading declarations.
+    declarations = {}
+    if any(not attrs.get("dir") for _, attrs in header_ports):
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", "", cleaned, flags=re.S)
+        module = re.search(r"\bmodule\b.*?\bendmodule\b", body, flags=re.S)
+        body = module[0] if module else body
+        # Private function/task arguments belong to their own scope.
+        body = re.sub(r"\bfunction\b.*?\bendfunction\b|\btask\b.*?\bendtask\b", "", body, flags=re.S)
+        for direction, width, names in re.findall(
+            r"\b(input|output|inout)\s+(?:(?:wire|reg|logic)\s+)?"
+            r"(?:signed\s+)?(\[[^;]+?\])?\s*([^;()]+);", body
+        ):
+            for name in names.split(","):
+                name = name.strip()
+                if _IDENTIFIER_RE.fullmatch(name):
+                    declarations[name] = {"dir": direction, "width_expr": width or "1"}
     return [
         MarkdownPort(
             name=name,
-            direction=normalize_direction(attrs.get("dir")),
-            width=normalize_width(attrs.get("width_expr") or "1"),
+            direction=normalize_direction(port_attrs.get("dir")),
+            width=normalize_width(port_attrs.get("width_expr") or "1"),
         )
-        for name, attrs in extract_module_header_ports(cleaned)
+        for name, attrs in header_ports
+        for port_attrs in [declarations.get(name, attrs) if not attrs.get("dir") else attrs]
     ]
 
 

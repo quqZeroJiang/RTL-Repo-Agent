@@ -18,8 +18,7 @@ def share_repair_context(payload):
     The caller's candidate, targets and diagnostics remain authoritative and
     untouched. References exist only in the model's reading context.
     """
-    from .evidence import deduplicate_evidence
-    projected = deduplicate_evidence(copy.deepcopy(payload))
+    projected = copy.deepcopy(payload)
     counts = Counter()
     values = {}
 

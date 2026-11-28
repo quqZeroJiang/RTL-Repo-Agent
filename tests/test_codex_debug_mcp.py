@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -696,6 +697,21 @@ def test_codex_runner_discards_unvalidated_native_edit(
     assert descriptor.top_rtl.read_text(encoding="utf-8") == INITIAL_RTL
 
 
+@pytest.mark.parametrize('name', ['.git', '.codex', '.agents'])
+def test_scope_allows_only_empty_runtime_directories(run_descriptor, tmp_path, name):
+    descriptor = run_descriptor
+    baseline = tmp_path/'spec_baseline'
+    shutil.copytree(descriptor.spec_root, baseline)
+    directory = descriptor.task_root/name
+    directory.mkdir()
+    assert not CodexDebugRunner._task_scope_violations(descriptor, baseline)
+    (directory/'config').write_text('changed')
+    assert CodexDebugRunner._task_scope_violations(descriptor, baseline)
+    shutil.rmtree(directory)
+    directory.symlink_to(tmp_path, target_is_directory=True)
+    assert any('symlink' in s for s in CodexDebugRunner._task_scope_violations(descriptor, baseline))
+
+
 def test_codex_runner_rejects_spec_or_out_of_scope_modification(
     run_descriptor: CodexDebugRunDescriptor,
     monkeypatch: pytest.MonkeyPatch,
@@ -722,6 +738,30 @@ def test_codex_runner_rejects_spec_or_out_of_scope_modification(
     assert "outside merged RTL" in result.reason
     assert not (descriptor.task_root / "outside.txt").exists()
     assert descriptor.top_rtl.read_text(encoding="utf-8") == INITIAL_RTL
+
+
+def test_accepted_rtl_passes_with_empty_launcher_directories(run_descriptor, monkeypatch):
+    verifier = run_descriptor.private_root.parent/'verify.py'
+    _write_parent_verifier(verifier)
+    descriptor = run_descriptor.model_copy(update={'verify_script': verifier})
+    monkeypatch.setattr(session_module, 'check_syntax', lambda *_a, **_k: (True, 'ok'))
+    runner = CodexDebugRunner(timeout=10)
+    def process(*args, **kwargs):
+        for name in ('.git', '.codex', '.agents'):
+            (descriptor.task_root/name).mkdir(exist_ok=True)
+        current = CodexDebugSession.from_descriptor_path(descriptor.private_root/'run_descriptor.json',
+            reviewer=FakeReviewer(descriptor.debug_workdir, results=[(True, 0, 'Summary:\n  system_verify: PASS\n')]))
+        try:
+            descriptor.top_rtl.write_text(EDITED_RTL)
+            evaluated = current.validate_rtl_changes('evaluate')
+            current.validate_rtl_changes('accept', candidate_id=evaluated['candidate_id'])
+        finally:
+            current.close()
+        return 0, False, '', ''
+    monkeypatch.setattr(runner, '_run_process', process)
+    result = runner.run(descriptor)
+    assert result.is_pass and result.status == 'pass'
+    assert descriptor.top_rtl.read_text() == EDITED_RTL
 
 
 def test_codex_runner_preserves_accepted_rtl_on_scope_violation(
@@ -777,6 +817,7 @@ def test_codex_runner_preserves_accepted_rtl_on_scope_violation(
     assert "read-only spec tree changed" in result.reason
     assert "out-of-scope task path: outside.txt" in result.reason
     assert "parent verifier rejected" not in result.reason
+    assert result.status == 'error'
     assert descriptor.top_rtl.read_text(encoding="utf-8") == EDITED_RTL
     assert not (descriptor.task_root / "outside.txt").exists()
     assert (descriptor.spec_root / "spec.md").read_text(encoding="utf-8").startswith("# top")

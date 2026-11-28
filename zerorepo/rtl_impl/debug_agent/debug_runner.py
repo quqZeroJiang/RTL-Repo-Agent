@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from zerorepo.config.paths import realbench_root, verilator_bin
+
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout, artifact_path, artifact_dir
 from zerorepo.rtl_impl.artifact_retention import ArtifactRetention
 
@@ -27,7 +29,7 @@ DebugStatus = Literal["disabled", "skipped", "pass", "fixed", "fail", "error"]
 class RtlDebugConfig:
     enabled: bool = True
     backend: Literal["repo_react", "codex"] = "repo_react"
-    oracle_root: str = "/home/mokita/RealBench"
+    oracle_root: str = str(realbench_root())
     max_trials: int = 30
     allow_failure: bool = False
     toolchain_bin: str = ""
@@ -1018,20 +1020,9 @@ class ModuleDebugRunner:
         return text.strip()
 
     def _ensure_toolchain_path(self) -> None:
-        if which("verilator"):
-            return
-        candidates = [
-            Path(self.config.toolchain_bin).expanduser() if self.config.toolchain_bin else None,
-            Path("/home/mokita/miniconda3/envs/realbench/bin"),
-            Path("/home/mokita/miniconda3/bin"),
-        ]
-        for candidate in candidates:
-            if candidate is None:
-                continue
-            verilator = candidate / "verilator"
-            if verilator.is_file():
-                os.environ["PATH"] = f"{candidate}{os.pathsep}{os.environ.get('PATH', '')}"
-                return
+        directory = verilator_bin(self.config.toolchain_bin)
+        if directory:
+            os.environ["PATH"] = f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"
 
     def _select_testbench(self, oracle_dir: Path, module_name: str) -> Path:
         candidates = sorted(oracle_dir.glob(f"{module_name}_testbench.sv")) or sorted(oracle_dir.glob("*testbench.sv"))

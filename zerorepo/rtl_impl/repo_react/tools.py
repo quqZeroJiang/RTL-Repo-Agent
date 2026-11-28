@@ -70,6 +70,9 @@ STAGE_ARTIFACTS = {
     "stage6_merge": "stage6_merge.json",
 }
 STAGE_ARTIFACTS = {name: str(artifact_path(Path("."), filename)) for name, filename in STAGE_ARTIFACTS.items()}
+STAGE_ARTIFACTS.update({'requirements': 'plan/stage1/requirements.json',
+                        'architecture': 'plan/stage2/architecture.json',
+                        'interfaces': 'plan/stage3/interfaces.json'})
 
 
 
@@ -1796,6 +1799,22 @@ class RepoReActTools:
         if root is None:
             return result
 
+        compact_marker = root / 'plan/state/planning_version.json'
+        if compact_marker.exists():
+            architecture = self._read_json_file(root / 'plan/stage2/architecture.json') or {}
+            module = next((m for m in architecture.get('selected', {}).get('modules', []) if m['name'] == module_name), {})
+            requirements_path = root / 'plan/stage1/requirements.json'
+            requirements = json.loads(requirements_path.read_text()) if requirements_path.is_file() else []
+            result['module'] = module or {'name': module_name}
+            if 'spec' in sections:
+                result['specs'] = [{'fragment': {'id': r['id'], 'text': r['text'], 'source_refs': r['source_refs']}}
+                                   for r in requirements if r['id'] in module.get('requirement_refs', [])]
+            if 'skeleton' in sections:
+                result['skeleton_artifact'] = self._read_json_file(root / f'plan/stage3/modules/{module_name}/skeleton.json')
+            if 'plan' in sections:
+                result['plan_artifact'] = self._read_json_file(root / f'plan/stage4/modules/{module_name}/tasks.json')
+            return result
+
         paths = {
             "spec": ArtifactLayout(root).module(3, module_name, "spec_context.json"),
             "skeleton": ArtifactLayout(root).module(3, module_name, "skeleton.json"),
@@ -1953,7 +1972,7 @@ class RepoReActTools:
             if isinstance(item, dict)
         }
 
-        all_blocks = [item for item in skeleton.get("structural_blocks") or [] if isinstance(item, dict)]
+        all_blocks = [item for item in skeleton.get("blocks") or skeleton.get("structural_blocks") or [] if isinstance(item, dict)]
         selected_blocks = [item for item in all_blocks if self._semantic_item_matches(item, terms)]
         if focused and all_blocks and not selected_blocks:
             selected_blocks = all_blocks[:6]
@@ -1962,6 +1981,7 @@ class RepoReActTools:
             {
                 **item,
                 "planning_block_id": item.get("planning_block_id")
+                or item.get("id")
                 or item.get("block_id")
                 or item.get("block_label"),
             }
@@ -1970,6 +1990,7 @@ class RepoReActTools:
         selected_block_ids = {
             str(
                 item.get("planning_block_id")
+                or item.get("id")
                 or item.get("block_id")
                 or item.get("block_label")
                 or ""
@@ -1977,7 +1998,8 @@ class RepoReActTools:
             for item in selected_blocks
         }
 
-        all_subtasks = [item for item in plan.get("subtasks") or [] if isinstance(item, dict)]
+        all_subtasks = ([{'id': bid, 'target': bid} for bid in plan['block_ids']] if 'block_ids' in plan else
+                        [item for item in plan.get("subtasks") or [] if isinstance(item, dict)])
         selected_subtasks = []
         for item in all_subtasks:
             refs = {str(ref) for ref in item.get("spec_refs") or []}
@@ -2125,6 +2147,28 @@ class RepoReActTools:
                 )
 
         per_text_budget = max(500, min(4000, max(1, int(max_chars)) // 5))
+        if 'blocks' in skeleton:
+            # Consume compact decisions directly. No empty legacy obligation,
+            # overlay, source-evidence or timing-contract objects are created.
+            budget = max(500, max(1, int(max_chars)) // 4)
+            requirements, cut_spec = _budget_json_items(
+                [{'id': item['fragment'].get('id'),
+                  'text': item['fragment'].get('text', ''),
+                  'source_refs': item['fragment'].get('source_refs', [])}
+                 for item in selected_specs], max_chars=budget)
+            blocks, cut_blocks = _budget_json_items(selected_blocks, max_chars=budget)
+            neighbors, neighbor_warnings = self._module_neighbors(module_name, module)
+            self.state.observed_tb_or_spec_or_kg = True
+            self.state.observed_spec_or_stage = True
+            self.state.observed_stage_artifact = True
+            return {'status': 'ok', 'source': source, 'module': {'name': module_name,
+                        'goal': module.get('goal') or module.get('role', '')},
+                    'requirements': requirements, 'blocks': blocks, 'block_order': plan.get('block_ids', []),
+                    'interface': skeleton.get('header', ''), 'declarations': skeleton.get('declarations', ''),
+                    'editable_rtl_blocks': editable_rtl_blocks, 'block_alignment': block_alignment,
+                    'neighbors': neighbors, 'warnings': [*warnings, *neighbor_warnings],
+                    'truncated': cut_spec or cut_blocks or len(all_blocks) > len(selected_blocks)}
+
         spec_fragments = []
         for item in selected_specs:
             fragment = dict(item.get("fragment") or {})
@@ -2226,6 +2270,29 @@ class RepoReActTools:
                 or invariants_budget_truncated
             ),
         }
+        try:
+            coordination = json.loads(self.state.input.contract_json or "{}").get("fragment_coordination", {})
+            local = coordination.get("modules", {}).get(module_name)
+            if local:
+                fragments = local.get("fragments", [])
+                selected = {f["task_id"] for f in fragments if not focus_signal_terms or
+                    {n.lower() for n in f.get("boundary", {}).get("owns", []) + f.get("boundary", {}).get("provides", [])} & set(focus_signal_terms)}
+                dependencies = local.get("dependencies", [])
+                for _ in range(len(fragments)):
+                    upstream = {p for edge in dependencies if edge.get("consumer") in selected
+                                for p in edge.get("producers", [])}
+                    if upstream <= selected:
+                        break
+                    selected |= upstream
+                focused_fragments, cut = _budget_json_items(
+                    [f for f in fragments if f["task_id"] in selected], max_chars=list_budget)
+                edges, edge_cut = _budget_json_items(
+                    [e for e in dependencies if e.get("consumer") in selected], max_chars=list_budget)
+                payload["fragment_coordination"] = {"fragments": focused_fragments, "dependencies": edges,
+                    "origin": local.get("origin", "planning_and_stage5_snapshot"),
+                    "instruction": coordination.get("instruction", ""), "truncated": cut or edge_cut}
+        except (ValueError, TypeError, AttributeError):
+            pass  # Optional planning hints cannot hide executable verification evidence.
         self.state.observed_tb_or_spec_or_kg = True
         self.state.observed_spec_or_stage = True
         self.state.observed_stage_artifact = True
@@ -2338,6 +2405,13 @@ class RepoReActTools:
             max_rows=max_rows,
         )
         result["timescale"] = getattr(vcd, "timescale", None)
+        if result['timescale'] is None:
+            # Older vcdvcd exposes signal values but drops the header timescale.
+            wave_path = self.state.input.debug_workdir / 'wave.vcd'
+            if wave_path.is_file():
+                with wave_path.open(encoding='utf-8', errors='replace') as stream:
+                    match = re.search(r'\$timescale\s+(.*?)\s*\$end', stream.read(8192), re.S)
+                if match:result['timescale'] = ' '.join(match[1].split())
         result["time_unit"] = "VCD ticks; interpret with timescale"
         return result
 
@@ -3583,11 +3657,12 @@ class RepoReActTools:
         if not isinstance(skeleton, dict):
             return set(), {}
         by_id: dict[str, dict[str, Any]] = {}
-        for item in skeleton.get("structural_blocks") or []:
+        for item in skeleton.get("blocks") or skeleton.get("structural_blocks") or []:
             if not isinstance(item, dict):
                 continue
             planning_block_id = str(
                 item.get("planning_block_id")
+                or item.get("id")
                 or item.get("block_id")
                 or item.get("block_label")
                 or ""

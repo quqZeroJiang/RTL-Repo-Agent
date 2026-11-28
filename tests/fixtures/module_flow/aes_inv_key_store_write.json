@@ -1,0 +1,40 @@
+{
+  "source": "Generated candidate from 20261122T085135Z_2e7a2cf2/run_002/attempt_003; no reference implementation.",
+  "skeleton": {
+    "declarations": "reg done;\nreg [127:0] text_out;\nreg [127:0] text_in_r;\nreg [7:0] sa [0:3][0:3];\nreg [3:0] dcnt;\nreg [127:0] kb [10:0];\nreg [3:0] kcnt;\nreg ld_r;\nreg go;\nreg [2:0] state;\nwire [2:0] next_state;\nwire [31:0] wk0;\nwire [31:0] wk1;\nwire [31:0] wk2;\nwire [31:0] wk3;\nwire [31:0] w0;\nwire [31:0] w1;\nwire [31:0] w2;\nwire [31:0] w3;\nwire [7:0] sa_init [0:3][0:3];\nwire [7:0] sa_sr [0:3][0:3];\nwire [7:0] sa_sub [0:3][0:3];\nwire [7:0] sa_ark [0:3][0:3];\nwire [7:0] sa_next [0:3][0:3];\nwire [7:0] sa_input [0:3][0:3];\nwire [127:0] text_out_next;\nlocalparam [2:0] IDLE = 3'd0, KEY_LOAD = 3'd1, KEY_EXPANSION = 3'd2, KEY_STORED = 3'd3, INITIAL_ROUND = 3'd4, STANDARD_ROUND = 3'd5, FINAL_ROUND = 3'd6, DONE = 3'd7;",
+    "blocks": [
+      {
+        "id": "key_store_seq",
+        "kind": "sequential",
+        "goal": "Store the expanded round keys into the reverse-order key buffer.",
+        "reads": [
+          "key",
+          "wk0",
+          "wk1",
+          "wk2",
+          "wk3",
+          "state",
+          "kcnt"
+        ],
+        "writes": [
+          "kb"
+        ],
+        "depends_on": [
+          "u_key_expand",
+          "ctrl_fsm_seq",
+          "ctrl_regs_seq"
+        ],
+        "requirement_refs": [
+          "R4",
+          "R5",
+          "R20"
+        ],
+        "clock_events": [
+          "posedge clk"
+        ]
+      }
+    ],
+    "header": "module aes_inv_cipher_top(clk, rst, kld, ld, done, key, text_in, text_out );\ninput\t\tclk, rst;\ninput\t\tkld, ld;\noutput\t\tdone;\ninput\t[127:0]\tkey;\ninput\t[127:0]\ttext_in;\noutput\t[127:0]\ttext_out;"
+  },
+  "candidate": "always @(posedge clk) begin\n  if (state == KEY_LOAD) begin\n    kb[10] <= key;\n  end else if (state == KEY_EXPANSION) begin\n    case (kcnt)\n      4'hA : kb[9]  <= {wk3, wk2, wk1, wk0};\n      4'h9 : kb[8]  <= {wk3, wk2, wk1, wk0};\n      4'h8 : kb[7]  <= {wk3, wk2, wk1, wk0};\n      4'h7 : kb[6]  <= {wk3, wk2, wk1, wk0};\n      4'h6 : kb[5]  <= {wk3, wk2, wk1, wk0};\n      4'h5 : kb[4]  <= {wk3, wk2, wk1, wk0};\n      4'h4 : kb[3]  <= {wk3, wk2, wk1, wk0};\n      4'h3 : kb[2]  <= {wk3, wk2, wk1, wk0};\n      4'h2 : kb[1]  <= {wk3, wk2, wk1, wk0};\n      4'h1 : kb[0]  <= {wk3, wk2, wk1, wk0};\n      default: begin end\n    endcase\n  end\nend"
+}

@@ -315,8 +315,13 @@ class PlannerLLMClient:
             values.update(total_timeout_seconds=1200, first_content_timeout_seconds=480,
                           reasoning_timeout_seconds=900)
         values.update(self.request_policy.get("retrieval" if retrieval else "generation", {}))
-        if stage == "stage5_codegen" and not retrieval:
-            values.update(first_content_timeout_seconds=240, retry_first_content_timeout=True)
+        if stage.startswith("stage5") and not retrieval:
+            # Active reasoning may run past the first-text deadline, but remains
+            # bounded by its own deadline, idle limit and the total request cap.
+            # Do not discard the same reasoning stream and restart it internally.
+            values.update(total_timeout_seconds=900, first_content_timeout_seconds=600,
+                          reasoning_timeout_seconds=600, retry_first_content_timeout=False,
+                          retry_idle_timeout=False)
         values.update(self.request_policy.get("stages", {}).get(stage, {}))
         output_root = output_root if output_root is not None else self.output_root
         values.update(stage=stage, module=module, repair_attempt=attempt,

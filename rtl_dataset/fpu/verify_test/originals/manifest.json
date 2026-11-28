@@ -1,0 +1,25 @@
+{
+  "baseline_kind": "official_adapted",
+  "patch_version": "official-tb-restore-v2",
+  "modifications": [
+    "Rename the testbench/DUT instance; retain the original 1ps timescale, all delays, input assignments and 50 comparisons.",
+    "Replace result printing with zero-delay records; do not wait for ready. Replace the final finish with a checked summary."
+  ],
+  "sources": {
+    "fpu_TB.v": {
+      "path": "Des/double_fpu/fpu/fpu_TB.v",
+      "sha256": "21f5327059e419e3fb96995c04a1704d09a06c6de9a6d1c2a5461b68ffbd29f6"
+    }
+  },
+  "calibration": {
+    "classification": "positive_control_pass",
+    "status": "pass",
+    "failures": []
+  },
+  "resources": {
+    "CALIBRATION.json": "2c186a09999fda79cd3422592c7cbec6e58c260b4c95225bc745b2886371f5a3",
+    "fpu_testbench.sv": "82424461bb12d2ecaeb5b7bd43378136ab5d5a9d9da77227186e42c7e0dc9371",
+    "originals/adaptation.patch": "7a7ac5af62e68d4f4d6c3c1eecc7cbfadd80d325a02a871fb690ce71863eda3f",
+    "originals/fpu_TB.v": "21f5327059e419e3fb96995c04a1704d09a06c6de9a6d1c2a5461b68ffbd29f6"
+  }
+}

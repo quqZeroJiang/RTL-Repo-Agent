@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from zerorepo.config.paths import verilator_bin
+
 from zerorepo.rtl_impl.artifact_layout import ArtifactLayout, artifact_path, artifact_dir
 from zerorepo.rtl_impl.artifact_retention import ArtifactRetention
 
@@ -57,12 +59,12 @@ class SystemSimReviewer:
         generated_dir: str | Path,
         verify_script: str | Path,
         output_dir: str | Path,
-        timeout: int = 300,
+        timeout: int | None = 300,
     ) -> None:
         self.generated_dir = Path(generated_dir)
         self.verify_script = Path(verify_script)
         self.output_dir = Path(output_dir)
-        self.timeout = int(timeout)
+        self.timeout = int(timeout) if timeout is not None else None
 
     def for_candidate(self,candidate_root,output_dir):
         return type(self)(generated_dir=candidate_root,verify_script=self.verify_script,
@@ -419,10 +421,18 @@ class SystemDebugRunner:
                 contract_json=contract_json,
                 extra_top_rtl=extra_top_rtl,
             )
-            reviewer = SystemSimReviewer(generated_dir=generated_dir, verify_script=verify_script, output_dir=workdir)
+            reviewer = SystemSimReviewer(generated_dir=generated_dir, verify_script=verify_script, output_dir=workdir,
+                                         timeout=None if getattr(task, 'module_task_context', None) else 300)
             is_pass, mismatch_count, sim_output = reviewer.review()
             initial_sim_path = workdir / "initial_system_sim_output.json"
             initial_sim_path.write_text(sim_output, encoding="utf-8")
+            if getattr(task, "module_task_context", None) and (workdir / "evaluation.json").is_file():
+                module_evaluation = json.loads((workdir / "evaluation.json").read_text())
+                if module_evaluation.get("status") == "tool_error":
+                    return SystemDebugResult(top_module=runtime_top_module, planner_top_module=planner_top_module,
+                        status="error", workdir=str(workdir), generated_dir=str(generated_dir),
+                        verify_dir=str(verify_dir), verify_script=str(verify_script),
+                        sim_output_path=str(initial_sim_path), reason="Module verification environment error: " + module_evaluation.get("message", ""))
             if is_pass:
                 return SystemDebugResult(
                     top_module=runtime_top_module,
@@ -569,17 +579,9 @@ class SystemDebugRunner:
         return Path(self.config.oracle_root) / "system_task" / top_module / "verify_test"
 
     def _ensure_toolchain_path(self) -> None:
-        if shutil.which("verilator"):
-            return
-        candidates = [
-            Path(self.config.toolchain_bin).expanduser() if self.config.toolchain_bin else None,
-            Path("/home/mokita/miniconda3/envs/realbench/bin"),
-            Path("/home/mokita/miniconda3/bin"),
-        ]
-        for candidate in candidates:
-            if candidate is not None and (candidate / "verilator").is_file():
-                os.environ["PATH"] = f"{candidate}{os.pathsep}{os.environ.get('PATH', '')}"
-                return
+        directory = verilator_bin(self.config.toolchain_bin)
+        if directory:
+            os.environ["PATH"] = f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"
 
     def _select_verify_script(self, verify_dir: Path) -> Path | None:
         candidates = sorted(verify_dir.glob("*_verify.py"))
@@ -798,6 +800,14 @@ class SystemDebugRunner:
             }.items()
             if output_root is not None
         }
+        if output_root is not None and (output_root / 'plan/state/planning_version.json').is_file():
+            stage_artifacts = {name: str(output_root / relative) for name, relative in {
+                'requirements': 'plan/stage1/requirements.json',
+                'architecture': 'plan/stage2/architecture.json',
+                'interfaces': 'plan/stage3/interfaces.json',
+                'module_plans': 'plan/stage4/module_plans.json',
+                'stage6_merge': 'generate/metadata/stage6_merge.json',
+            }.items()}
         runner = RepoReActRunner(
             cfg,
             sim_reviewer=sim_reviewer,
@@ -950,6 +960,7 @@ class SystemDebugRunner:
             initial_sim_output=sim_output,
             initial_wave_path=(workdir / "wave.vcd") if (workdir / "wave.vcd").is_file() else None,
             initial_mismatch_count=int(mismatch_count),
+            verifier_timeout=max(660, int(self.config.codex_timeout or 10800)) if getattr(task, 'module_task_context', None) else 300,
             max_validation_trials=min(30, int(self.config.max_trials)),
             kg=kg_config,
         )
@@ -989,6 +1000,9 @@ class SystemDebugRunner:
         final_wave = private_root / "final_verify" / "wave.vcd"
         if final_wave.is_file():
             shutil.copyfile(final_wave, workdir / "wave.vcd")
+        if result.status == 'error':
+            from zerorepo.rtl_impl.planning_version import PlanningEnvironmentError
+            raise PlanningEnvironmentError('Codex debug delivery interrupted; accepted RTL retained: ' + result.reason)
         return bool(result.is_pass), max(0, int(result.patch_attempts) - descriptor.validation_trial_offset)
 
     @staticmethod

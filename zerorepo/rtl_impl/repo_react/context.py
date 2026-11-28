@@ -1506,6 +1506,7 @@ class DebugContextRouter:
                 "spec_fragments",
                 "skeleton_blocks",
                 "plan_subtasks",
+                "fragment_coordination",
                 "interface",
                 "semantic_invariants",
                 "editable_rtl_blocks",
