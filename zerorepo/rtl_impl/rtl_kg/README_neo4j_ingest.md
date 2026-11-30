@@ -2,11 +2,11 @@
 
 ### 1) 启动 Neo4j（Docker）
 ```bash
-conda activate RTL-Agent
-cd /home/mokita/RPG-ZeroRepo
+source .venv-rtl/bin/activate
+export NEO4J_PASSWORD="填写数据库密码"
 docker compose -f zerorepo/rtl_impl/rtl_kg/docker-compose.dev.yml up -d
 ```
-打开浏览器：`http://localhost:7474`，账号/密码：`neo4j / neo4j123456`（可在 compose 里改）。
+打开浏览器：`http://localhost:7474`，账号为 `neo4j`，密码使用启动前导出的 `NEO4J_PASSWORD`。
 
 ### 2) 安装 Python 依赖
 ```bash
@@ -20,7 +20,7 @@ python -m zerorepo.rtl_impl.rtl_kg.ingest_rtl_kg_to_neo4j \
   --repo /path/to/your/rtl/repo \
   --neo4j-uri bolt://localhost:7687 \
   --neo4j-user neo4j \
-  --neo4j-pass neo4j123456 \
+  --neo4j-pass "$NEO4J_PASSWORD" \
   --mode full
 ```
 也可直接运行脚本：
@@ -29,7 +29,7 @@ python zerorepo/rtl_impl/rtl_kg/ingest_rtl_kg_to_neo4j.py \
   --repo /path/to/your/rtl/repo \
   --neo4j-uri bolt://localhost:7687 \
   --neo4j-user neo4j \
-  --neo4j-pass neo4j123456 \
+  --neo4j-pass "$NEO4J_PASSWORD" \
   --mode full
 ```
 

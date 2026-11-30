@@ -1,0 +1,20 @@
+# RTL CLI direct dependencies, matching the locally checked Python 3.12 setup.
+# Transitive dependencies are not locked; historical requirements*.txt target
+# other workflows and should not be mixed into this environment.
+openai==2.24.0
+pydantic==2.12.5
+PyYAML==6.0.3
+agentscope==1.0.7
+mcp==1.27.0
+tree-sitter==0.25.2
+tree-sitter-verilog==1.0.3
+neo4j==6.1.0
+vcdvcd==1.0.6
+httpx==0.28.1
+tiktoken==0.12.0
+json-repair==0.59.5
+networkx==3.6.1
+numpy==2.4.2; python_version >= "3.11"
+sqlalchemy[asyncio]==2.0.48
+python-dotenv==1.2.2
+pytest==9.0.2

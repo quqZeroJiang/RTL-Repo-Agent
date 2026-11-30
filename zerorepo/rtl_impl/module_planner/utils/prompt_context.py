@@ -18,8 +18,7 @@ def share_repair_context(payload):
     The caller's candidate, targets and diagnostics remain authoritative and
     untouched. References exist only in the model's reading context.
     """
-    from .evidence import deduplicate_evidence
-    projected = deduplicate_evidence(copy.deepcopy(payload))
+    projected = copy.deepcopy(payload)
     counts = Counter()
     values = {}
 
@@ -57,18 +56,44 @@ def share_repair_context(payload):
 SHARED_INPUT_MARKER = "Complete input sections, evidence and shared values:\n"
 
 
-def shared_input_prompt(instructions, inputs):
+def expand_shared_context(projected):
+    """Resolve our reading references for another whole-request projection."""
+    shared = projected.get("shared_values", {})
+    def contexts(item, active=()):
+        if isinstance(item, dict):
+            if set(item) == {"context_ref"}:
+                key = item["context_ref"]
+                if key in active or key not in shared:
+                    raise ValueError("Invalid shared context reference")
+                return contexts(shared[key], (*active, key))
+            return {k: contexts(v, active) for k, v in item.items()}
+        return [contexts(v, active) for v in item] if isinstance(item, list) else item
+    inputs = contexts(projected["inputs"])
+    evidence = inputs.pop("evidence", {})
+    def sources(item):
+        if isinstance(item, dict):
+            if set(item) == {"evidence_ref"} and item["evidence_ref"] in evidence:
+                return copy.deepcopy(evidence[item["evidence_ref"]])
+            return {k: sources(v) for k, v in item.items()}
+        return [sources(v) for v in item] if isinstance(item, list) else item
+    return sources(inputs)
+
+
+def shared_input_prompt(instructions, inputs, *, preserve_order=False, output_rule=None):
     """Serialize a structured view without dropping any logical input section.
 
     Keep the original expanded prompt as the checkpoint identity. This is only
     its wire representation; the artifact schema and source authority stay fixed.
     """
+    output_rule = output_rule or "Return the required artifact JSON with complete canonical values, never reference wrappers."
+    projected = share_repair_context(inputs)
+    serialized = json.dumps(projected, ensure_ascii=False, separators=(",", ":")) if preserve_order else encode(projected)
     return (instructions + "\n\nInput sections are provided as structured JSON below. "
             "Read context_ref through shared_values and evidence_ref through inputs.evidence; "
             "references are reading aids only. Resolve them before using any value. "
-            "All original input sections, including the complete Markdown skeleton, are retained. "
-            "Return the required artifact JSON with complete canonical values, never reference wrappers.\n\n"
-            + SHARED_INPUT_MARKER + encode(share_repair_context(inputs)))
+            "All supplied input sections are retained. "
+            + output_rule + "\n\n"
+            + SHARED_INPUT_MARKER + serialized)
 
 
 def native_target_originals(targets):

@@ -23,6 +23,7 @@ is never exposed to the agent through this script's arguments or output.
 """
 
 import os
+from zerorepo.config.paths import realbench_root, verilator_bin
 import re
 import sys
 import tempfile
@@ -32,9 +33,9 @@ import shutil
 # ---------------------------------------------------------------------------
 # Path configuration
 # ---------------------------------------------------------------------------
-REALBENCH_ROOT = "/home/mokita/RealBench"
+REALBENCH_ROOT = str(realbench_root())
 SYSTEM_TEST_DIR = os.path.join(REALBENCH_ROOT, "system", "aes_inv_cipher_top")
-CONDA_REALBENCH_BIN = "/home/mokita/miniconda3/envs/realbench/bin"
+CONDA_REALBENCH_BIN = verilator_bin()
 BUILD_ARTIFACTS = {"obj_dir", "logs", "coverage.dat", "wave.vcd"}
 
 # ---------------------------------------------------------------------------

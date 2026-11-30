@@ -1,0 +1,26 @@
+{
+  "baseline_kind": "official_adapted",
+  "patch_version": "official-tb-restore-v2",
+  "modifications": [
+    "Remove the include of DUT cordic.v; select the existing PIPELINE/ROTATE/RADIAN_16 configuration with compiler defines.",
+    "Rename the testbench/DUT instance for diagnostics; preserve all nonblocking assignments, table entries, sampling positions and the original signed error comparison.",
+    "Replace printing with zero-delay records and append finish/reporting after the original final clock sequence."
+  ],
+  "sources": {
+    "tb_cordic.v": {
+      "path": "Des/cordic_core/cordic/tb_cordic.v",
+      "sha256": "3deac6b045a81939027563cec4ca8c033d07329273c46a62899ea903a3b521db"
+    }
+  },
+  "calibration": {
+    "classification": "positive_control_pass",
+    "status": "pass",
+    "failures": []
+  },
+  "resources": {
+    "CALIBRATION.json": "6262a44d68ed3db8496344442c282786fd14a2eb8b48f0f7c2d0709c2ff7bec2",
+    "cordic_testbench.sv": "76771fa4287bc353b894b90182e8203c4494b0252bed7826ee8e1c736b74ebbe",
+    "originals/adaptation.patch": "63355b8aae8ca5c006ca062dc8906bd99ebcd2b932cb4fb02e587dfc258b1024",
+    "originals/tb_cordic.v": "3deac6b045a81939027563cec4ca8c033d07329273c46a62899ea903a3b521db"
+  }
+}

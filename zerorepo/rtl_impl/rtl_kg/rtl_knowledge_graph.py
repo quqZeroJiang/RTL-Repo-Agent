@@ -292,7 +292,11 @@ class KnowledgeGraphRTL:
             if not cands:
                 continue
 
-            # If multiple, choose same-path first; else first
+            # Never guess which definition was elaborated.
+            if len(cands) != 1:
+                attrs['resolution_status'] = 'unresolved'
+                attrs.setdefault('diagnostics', []).append('duplicate_module_definition')
+                continue
             chosen = cands[0]
             inst_path = getattr(n.node, "path", "")
             for m in cands:
@@ -308,6 +312,30 @@ class KnowledgeGraphRTL:
                     props={"eid": make_eid(n.uid, "OF_MODULE", chosen.uid), "conf": 1.0},
                 )
             )
+        definitions = {e.source.uid: e.target.uid for e in self.edges
+                       if e.type == KnowledgeGraphEdgeType.of_module}
+        ports = defaultdict(list)
+        for edge in self.edges:
+            if edge.type == KnowledgeGraphEdgeType.has and edge.target.kind().value == 'Port':
+                ports[edge.source.uid].append(edge.target)
+        normalized = []
+        for edge in self.edges:
+            if edge.type != KnowledgeGraphEdgeType.connects:
+                normalized.append(edge)
+                continue
+            props = dict(edge.props or {})
+            ordered = sorted(ports.get(definitions.get(edge.source.uid), []),
+                             key=lambda p: (p.node.attrs or {}).get('ordinal', 0))
+            if props.get('by') == 'positional' and int(props.get('ord', -1)) in range(len(ordered)):
+                props['p'] = ordered[int(props['ord'])].node.name
+            port = next((p for p in ordered if p.node.name == props.get('p')), None)
+            if port:
+                props.update(formal_port_uid=port.uid, direction=(port.node.attrs or {}).get('dir', 'unknown'),
+                             width_expr=(port.node.attrs or {}).get('width_expr', ''))
+            else:
+                props['resolution_status'] = 'unresolved'
+            normalized.append(KnowledgeGraphEdge(edge.source, edge.target, edge.type, props))
+        self.edges = normalized
 
     def _resolve_includes(self) -> None:
         """

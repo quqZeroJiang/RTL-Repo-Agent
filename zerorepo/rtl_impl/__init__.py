@@ -14,7 +14,6 @@ __all__ = [
     "RTLPropLevelAdapter",
     "PlannerRunner",
     "PlannerTaskInput",
-    "FinalModulePlan",
     "NullPlanningContextProvider",
     "NullPlanningArtifactSink",
 ]
@@ -27,7 +26,6 @@ if TYPE_CHECKING:
     from .module_planner import (
         PlannerRunner,
         PlannerTaskInput,
-        FinalModulePlan,
         NullPlanningContextProvider,
         NullPlanningArtifactSink,
     )
@@ -56,22 +54,19 @@ def __getattr__(name: str):
     if name in {
         "PlannerRunner",
         "PlannerTaskInput",
-        "FinalModulePlan",
-        "NullPlanningContextProvider",
+            "NullPlanningContextProvider",
         "NullPlanningArtifactSink",
     }:
         from .module_planner import (
             PlannerRunner,
             PlannerTaskInput,
-            FinalModulePlan,
-            NullPlanningContextProvider,
+                NullPlanningContextProvider,
             NullPlanningArtifactSink,
         )
 
         exports = {
             "PlannerRunner": PlannerRunner,
             "PlannerTaskInput": PlannerTaskInput,
-            "FinalModulePlan": FinalModulePlan,
             "NullPlanningContextProvider": NullPlanningContextProvider,
             "NullPlanningArtifactSink": NullPlanningArtifactSink,
         }

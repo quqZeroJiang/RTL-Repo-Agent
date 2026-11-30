@@ -216,36 +216,10 @@ class _PlanningKg:
     def query(self, cypher: str, params: dict[str, Any] | None = None, limit: int = 100) -> dict[str, Any]:
         del limit
         params = params or {}
-        if "collect(DISTINCT {fragment:" in cypher:
-            return {
-                "rows": [
-                    {
-                        "module": {"name": "top", "role": "wrapper", "stage2_fingerprint": "s2"},
-                        "specs": [
-                            {
-                                "fragment": {
-                                    "content_hash": self.spec_hash,
-                                    "source_file": "spec.md",
-                                },
-                                "relation": {
-                                    "local_ref": "S001",
-                                    "artifact_path": "plan/stage3/modules/top/spec_context.json",
-                                },
-                            }
-                        ],
-                        "skeleton": {
-                            "artifact_path": "plan/stage3/modules/top/skeleton.json",
-                            "content_hash": "sk-hash",
-                            "input_fingerprint": "s3",
-                        },
-                        "plan": {
-                            "artifact_path": "plan/stage4/modules/top/plan.json",
-                            "skeleton_content_hash": "sk-hash",
-                            "input_fingerprint": "s4",
-                        },
-                    }
-                ]
-            }
+        if 'collect(DISTINCT properties(r))' in cypher:
+            return {'rows': [{'module': {'name': 'top', 'role': 'wrapper'},
+                'requirements': [{'name': 'R1', 'text': 'Output y follows data signal a.', 'source_refs': ['S1']}],
+                'blocks': [{'name': 'B1', 'goal': 'drive y'}]}]}
         if "RETURN p.name AS name" in cypher:
             return {"rows": [{"name": "y", "attrs": {"dir": "output", "width_expr": "[0:0]"}, "path": "top.sv"}]}
         if "UNWIND coalesce" in cypher:
@@ -266,7 +240,7 @@ class _PlanningKg:
 
 def test_read_module_semantics_hydrates_current_planning_kg_artifacts(tmp_path: Path) -> None:
     output_root = tmp_path / "outputs"
-    _write_sidecars(output_root)
+    _write_compact_sidecars(output_root)
     spec_text = "Output y follows data signal a."
     tools = _make_tools(
         tmp_path,
@@ -276,11 +250,41 @@ def test_read_module_semantics_hydrates_current_planning_kg_artifacts(tmp_path: 
 
     result = tools.read_module_semantics("top")
 
-    assert result["source"] == "planning_kg"
-    assert result["spec_fragments"][0]["text"] == spec_text
-    assert result["interface"][0]["name"] == "y"
-    assert result["provenance"]["fingerprints"]["plan_skeleton_content"] == "sk-hash"
-    assert result["neighbors"][0]["instance_name"] == "u_child"
+    assert result['source'] == 'planning_kg'
+    assert result['requirements'][0]['text'] == spec_text
+    assert result['interface'].startswith('module top')
+    assert result['block_order'] == ['B1']
+    assert 'semantic_invariants' not in result and 'provenance' not in result
+    assert result['neighbors'][0]['instance_name'] == 'u_child'
+
+
+def _write_compact_sidecars(root):
+    values = {
+        'plan/state/planning_version.json': {'version': 'planning_compact_v1'},
+        'plan/stage1/requirements.json': [{'id': 'R1', 'text': 'Output y follows data signal a.', 'source_refs': ['S1']}],
+        'plan/stage2/architecture.json': {'selected': {'modules': [
+            {'name': 'top', 'goal': 'wrapper', 'requirement_refs': ['R1'], 'children': ['child']},
+            {'name': 'child', 'goal': 'child', 'requirement_refs': [], 'children': []}]}},
+        'plan/stage3/modules/top/skeleton.json': {'header': 'module top(input a, output y);', 'declarations': '',
+            'blocks': [{'id': 'B1', 'kind': 'combinational', 'goal': 'drive y', 'reads': ['a'],
+                        'writes': ['y'], 'depends_on': [], 'requirement_refs': ['R1'], 'clock_events': []}]},
+        'plan/stage4/modules/top/tasks.json': {'module': 'top', 'block_ids': ['B1']},
+    }
+    for name, value in values.items():
+        path = root / name;path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value))
+
+
+def test_compact_semantics_sidecar_has_no_legacy_contract_objects(tmp_path):
+    root = tmp_path / 'outputs';_write_compact_sidecars(root)
+    tools = _make_tools(tmp_path, output_root=root)
+    result = tools.read_module_semantics('top', focus_signals=['y'])
+    assert result['source'] == 'sidecar_fallback'
+    assert result['requirements'][0]['id'] == 'R1'
+    assert result['blocks'][0]['id'] == 'B1'
+    assert result['block_order'] == ['B1']
+    assert 'block_behavior_overlays' not in json.dumps(result)
+    assert 'semantic_invariants' not in result
 
 
 class _TraceKg:
@@ -364,10 +368,13 @@ def test_trace_signal_cause_returns_static_one_hop_and_child_output_boundary(tmp
         rtl_text=(
             "module top(input [7:0] a, output [7:0] y);\n"
             "assign y = a;\n"
+            "child u_child(.in(a),.out(y[7:0]));\n"
             "endmodule\n"
         ),
         kg_service=_TraceKg(),
     )
+
+    (tools.state.input.rtl_root / "child.sv").write_text("module child(input [7:0] in, output [7:0] out); assign out=in; endmodule\n")
 
     result = tools.trace_signal_cause("top", "y", time=10, expected_value="00000001")
 
@@ -384,16 +391,16 @@ def test_trace_signal_cause_returns_static_one_hop_and_child_output_boundary(tmp
         "signal": "out",
         "relation": "child_output_boundary",
     }.items() <= result["next_frontier"][0].items()
-    assert result["recommended_next_call"] == {
+    call = result["recommended_next_call"]
+    assert {key: call[key] for key in ("tool", "candidate_id", "reason")} == {
         "tool": "trace_signal_cause",
-        "args": {
-            "module_name": "child",
-            "signal_name": "out",
-            "time": 10,
-        },
         "candidate_id": "F1",
         "reason": "y is driven through instance u_child.out.",
     }
+    assert call["args"]["hierarchy_path"] == "u_child"
+    assert call["args"]["module_name"] == "child"
+    assert call["args"]["signal_name"] == "out"
+    assert call["args"]["investigation_id"] == result["investigation_id"]
     assert result["recommended_next_calls"][0] == result["recommended_next_call"]
     assert result["editable_rtl_blocks"][0]["rtl_block_id"] == "C1"
     assert result["editable_rtl_blocks"][0]["rtl_block_ref"] == "top:C1"
@@ -414,6 +421,7 @@ def test_trace_signal_cause_recommends_exact_round_key_child_port_next_hop(
         ),
         encoding="utf-8",
     )
+    (rtl_root / "aes_key_expand.sv").write_text("module aes_key_expand(output [127:0] round_key); assign round_key=128'b0; endmodule\n")
     workdir = tmp_path / "debug"
     workdir.mkdir()
     tools = RepoReActTools(
@@ -441,19 +449,19 @@ def test_trace_signal_cause_recommends_exact_round_key_child_port_next_hop(
         time=245,
     )
 
-    assert result["recommended_next_call"] == {
+    call = result["recommended_next_call"]
+    assert {key: call[key] for key in ("tool", "candidate_id", "reason")} == {
         "tool": "trace_signal_cause",
-        "args": {
-            "module_name": "aes_key_expand",
-            "signal_name": "round_key",
-            "time": 245,
-        },
         "candidate_id": "F1",
         "reason": (
             "round_key_wire is driven through instance "
             "u_key_expand.round_key."
         ),
     }
+
+
+    assert call["args"]["hierarchy_path"] == "u_key_expand"
+    assert call["args"]["signal_name"] == "round_key"
 
 
 def test_trace_signal_cause_samples_one_hop_vcd_values(tmp_path: Path) -> None:
@@ -486,7 +494,13 @@ $enddefinitions $end
     assert result["status"] == "ok"
     assert result["observed_value"] == "0"
     assert result["driver_candidates"][0]["rhs_observed_values"] == {"a": "1"}
-    assert result["driver_candidates"][0]["classification"] == "source_matches_expected_mux_wrong"
+    assert result["driver_candidates"][0]["classification"] == "assignment_observation_inconsistent"
+
+    tools.state.last_divergence_summary = {'status': 'sampling_alignment_unresolved'}
+    unresolved = tools.trace_signal_cause('top', 'y', time=10)
+    assert unresolved['status'] == 'static_only'
+    assert 'authoritative_sampling_alignment' in unresolved['missing_evidence']
+    assert unresolved['driver_candidates'][0]['classification'] == 'static_dependency'
     assert result["resolved_vcd_path"].endswith(".dut.y")
 
 
@@ -560,7 +574,7 @@ def test_trace_signal_frontier_is_condition_first_and_capped_at_twelve(tmp_path:
     ports = ", ".join([*(f"input c{i}" for i in range(8)), *(f"input a{i}" for i in range(8))])
     tools = _make_tools(
         tmp_path,
-        rtl_text=f"module top({ports}, output logic y);\\nalways @(*) if ({condition}) y = {rhs};\\nendmodule\\n",
+        rtl_text=f"module top({ports}, output logic y);\nalways @(*) if ({condition}) y = {rhs};\nendmodule\n",
     )
 
     result = tools.trace_signal_cause("top", "y", time=3)
@@ -622,7 +636,7 @@ $enddefinitions $end
 def test_trace_signal_cause_reverse_maps_child_input_to_parent_actual(tmp_path: Path) -> None:
     rtl_root = tmp_path / "rtl"
     rtl_root.mkdir()
-    write_artifact_text(rtl_root / "top.sv", "module top; endmodule\n", encoding="utf-8")
+    write_artifact_text(rtl_root / "top.sv", "module top(input [7:0] parent_bus); child u_child(.in(parent_bus),.out()); endmodule\n", encoding="utf-8")
     write_artifact_text(rtl_root / "child.sv",
         "module child(input [7:0] in, output [7:0] out);\nassign out = in;\nendmodule\n",
         encoding="utf-8",
@@ -654,7 +668,7 @@ def test_trace_signal_cause_reverse_maps_child_input_to_parent_actual(tmp_path: 
     assert result["boundary_mappings"][0]["mapping_direction"] == "child_to_parent"
     assert any(
         item["module"] == "top"
-        and item["signal"] == "a"
+        and item["signal"] == "parent_bus"
         and item["relation"] == "parent_input_boundary"
         for item in result["next_frontier"]
     )

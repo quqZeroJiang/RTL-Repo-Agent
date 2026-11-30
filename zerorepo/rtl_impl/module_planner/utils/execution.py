@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from functools import wraps
 import json
 import os
 import hashlib
@@ -20,13 +19,14 @@ from .artifact_store import atomic_write_json
 from .local_repair import fingerprint
 
 
-PLANNING_POLICY_VERSION = "planning_harness_v2"
+from zerorepo.rtl_impl.planning_version import PLANNING_VERSION
+PLANNING_POLICY_VERSION = PLANNING_VERSION
 CHECKPOINT_VERSION = "planning_node_v2"
 _CURRENT_NODE = ContextVar("planning_execution_node", default=None)
 
 
 class PlanningBudgetExceeded(LLMRequestError):
-    """A planning operation exhausted its current invocation's execution budget."""
+    """A planning operation exhausted its cumulative execution budget."""
 
 
 def fatal_request_error(error):
@@ -69,10 +69,9 @@ def _value(value):
 
 
 def template_fingerprint(stage=None):
-    root = Path(__file__).resolve().parents[1] / "prompts"
-    prefix = stage.split("_", 1)[0] if stage else ""
-    return fingerprint({p.name: p.read_text(encoding="utf-8") for p in sorted(root.glob("*.py"))
-                        if not prefix or p.stem.startswith(prefix)})
+    root = Path(__file__).resolve().parents[1]
+    files = list(root.rglob('*.py'))
+    return fingerprint({str(p.relative_to(root)): p.read_text(encoding='utf-8') for p in sorted(files)})
 
 
 class PlanningNode:
@@ -98,21 +97,19 @@ class PlanningNode:
                 self.state, self.restored = state, True
                 if state.status == "running":
                     state.status = "interrupted"
-            except (OSError, ValueError, KeyError, TypeError):
-                pass  # Diagnostics alone never authorize importing an old draft.
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ValueError(f'Invalid planning checkpoint {self.path}; refusing to regenerate the sample: {exc}') from exc
         self.started = time.monotonic()
-        self.attempts = 0
         self.prior_elapsed = self.state.elapsed_seconds
 
     @property
     def remaining(self):
-        return self.executor.node_timeout - (time.monotonic() - self.started)
+        return self.executor.node_timeout - self.prior_elapsed - (time.monotonic() - self.started)
 
     def consume(self, _snapshot=None):
-        if self.remaining <= 0 or self.attempts >= self.executor.max_attempts:
+        if self.remaining <= 0 or self.state.api_attempts >= self.executor.max_attempts:
             raise PlanningBudgetExceeded("Planning node budget exhausted", stage=self.state.stage,
                                         module=self.state.module, operation=self.state.operation)
-        self.attempts += 1
         self.state.api_attempts += 1
         self.state.status = "running"
         self.save()
@@ -165,7 +162,12 @@ class RequestExecutor:
         self.case_id = task.task_id
         self.run_id = uuid4().hex
         self.templates = template_fingerprint()
-        self.scope = {"task": _value(task), "sources": {
+        task_identity = _value(task)
+        if task_identity.get("rtl_flow") == "repo":
+            task_identity.pop("rtl_flow")
+        if task_identity.get("module_task_context") == {}:
+            task_identity.pop("module_task_context")
+        self.scope = {"task": task_identity, "sources": {
             str(Path(p).resolve()): fingerprint(Path(p).read_text(encoding="utf-8").replace("\r\n", "\n"))
             for p in task.spec_md_files}}
         self.scope["images"] = {str(Path(p).resolve()): hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).is_file() else None
@@ -180,7 +182,8 @@ class RequestExecutor:
         try:
             yield node
         except BaseException as exc:
-            node.state.status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+            from zerorepo.rtl_impl.planning_version import PlanningEnvironmentError
+            node.state.status = "interrupted" if isinstance(exc, (KeyboardInterrupt, PlanningEnvironmentError)) else "failed"
             node.state.last_error = f"{type(exc).__name__}: {exc}"
             node.save()
             raise
@@ -287,6 +290,21 @@ class RequestExecutor:
         input_chars = sum(len(str(m.get("content", ""))) for m in inputs.get("messages", []))
         if "messages" not in inputs:
             input_chars = len(inputs.get("system_prompt", "")) + len(inputs.get("user_prompt", ""))
+        wire_sections = {}
+        marker = "Complete input sections, evidence and shared values:\n"
+        wire_prompt = inputs.get("user_prompt", "")
+        if not wire_prompt:
+            wire_prompt = next((m.get("content", "") for m in reversed(inputs.get("messages", []))
+                if m.get("role") == "user" and isinstance(m.get("content"), str)
+                and marker in m["content"]), "")
+        if marker in wire_prompt:
+            try:
+                projected, _ = json.JSONDecoder().raw_decode(wire_prompt.split(marker, 1)[1])
+                wire_sections = {k: len(json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+                                 for k, v in projected.get("inputs", {}).items()}
+                wire_sections["shared_values"] = len(json.dumps(projected.get("shared_values", {}), ensure_ascii=False, separators=(",", ":")))
+            except (ValueError, TypeError, AttributeError):
+                pass
         base = {"request_id": request_id, "stage": options.stage, "module": options.module,
                 "operation": node.state.operation if node else options.operation,
                 "model": self.model.get("model"), "provider": self.model.get("provider"),
@@ -294,7 +312,7 @@ class RequestExecutor:
                 "is_repair": bool(node and (node.state.candidate is not None or node.state.issues or node.state.feedback)),
                 "full_object_regeneration": bool(node and node.state.targets.get("full")
                     and (node.state.candidate is not None or node.state.issues or node.state.feedback)),
-                "input_chars": input_chars,
+                "input_chars": input_chars, "wire_context_section_chars": wire_sections,
                 "prompt_component_chars": node.state.prompt_budget.get("components", {}) if node else {},
                 "context_section_chars": node.state.prompt_budget.get("context_sections", {}) if node else {}}
         snapshots = []
@@ -391,42 +409,3 @@ class RequestExecutor:
 
 def current_node():
     return _CURRENT_NODE.get()
-
-
-def prompt_semantic_view(value):
-    """Match persisted planning views without dropping authoritative fact evidence."""
-    if isinstance(value, dict):
-        if {"facts", "ambiguous_items", "source_files"} <= set(value):
-            return value
-        return {k: prompt_semantic_view(v) for k, v in value.items()
-                if k not in {"text_grounding", "input_fingerprint", "planning_policy_version"}}
-    if isinstance(value, list):
-        return [prompt_semantic_view(v) for v in value]
-    return value
-
-
-def planning_operation(function):
-    """Attach a durable operation without coupling observer/UI state to policy."""
-    @wraps(function)
-    def wrapped(self, *args, **kwargs):
-        executor = getattr(self.llm_client, "executor", None)
-        if executor is None or not self.stage_name.startswith(("stage1", "stage2", "stage3", "stage4")):
-            return function(self, *args, **kwargs)
-        import inspect
-        bound = inspect.signature(function).bind(self, *args, **kwargs)
-        values = bound.arguments
-        adapter = values.get("adapter")
-        prompt = values.get("prompt", "")
-        module = getattr(adapter, "module", "") or getattr(values.get("task_input"), "task_id", "")
-        operation = getattr(self, "_retry_output_name", "") or getattr(values.get("output_model"), "__name__", "") or function.__name__
-        with executor.node(self.stage_name, module, operation, {"prompt": prompt, "system": self.system_role}) as node:
-            self._last_quality_errors = []
-            result = function(self, *args, **kwargs)
-            if not self._last_quality_errors:
-                candidate = result.candidate if hasattr(result, "candidate") else _value(result)
-                node.inspect(candidate)
-                node.state.status = "completed"
-                node.state.last_error = ""
-                node.save()
-            return result
-    return wrapped

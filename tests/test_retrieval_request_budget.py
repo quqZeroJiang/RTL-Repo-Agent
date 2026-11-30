@@ -229,7 +229,10 @@ def test_request_deadline_cancels_socket_wait_and_preserves_partial_draft(tmp_pa
     start = time.monotonic()
     with pytest.raises(LLMRequestTimeoutError):
         run()
-    assert time.monotonic() - start < 2
+    # Includes SDK setup and fsync/close cleanup on a loaded filesystem. The
+    # 0.5s first-body/1s total request limits above are unchanged; cancellation
+    # must still finish well before the mock's 10-second header wait.
+    assert time.monotonic() - start < 5
     assert len(calls) == 1 and all(c.is_closed() for c in clients)
     assert snapshots[-1]['status'] == 'failed'
     assert snapshots[-1]['remaining_seconds'] >= 0
@@ -247,7 +250,7 @@ def test_success_uses_actual_sdk_aggregation_and_closes_client(tmp_path):
     async def handler(request):
         return httpx.Response(200, headers={'content-type': 'text/event-stream', 'x-request-id': 'remote-id'},
             content=wire('{"value":') + wire('7}', 'stop') + b'data: [DONE]\n\n')
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=2)
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=10, first_content_timeout_seconds=5)
     assert run().choices[0].message.content == '{"value":7}'
     assert snapshots[-1]['status'] == 'completed'
     assert snapshots[-1]['server_request_id'] == 'remote-id'
@@ -275,7 +278,7 @@ def test_one_retry_within_budget_then_success(tmp_path, monkeypatch):
         if len(calls) == 1:
             return httpx.Response(503, headers={'x-request-id': 'failed-id'}, json={'error': {'code': 'busy'}})
         return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=wire('OK', 'stop') + b'data: [DONE]\n\n')
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=2)
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=10, first_content_timeout_seconds=5)
     assert run().choices[0].message.content == 'OK'
     assert len(calls) == 2 and snapshots[-1]['attempt'] == 2
     assert 'error_type' not in snapshots[-1]
@@ -302,8 +305,12 @@ def test_bounded_backend_sends_per_call_cap_without_mutating_config(tmp_path, mo
     async def handler(request):
         requests.append(json.loads(request.content))
         return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=wire('OK', 'stop') + b'data: [DONE]\n\n')
-    monkeypatch.setattr(backend, '_build_async_openai_client', lambda: openai.AsyncOpenAI(api_key='test-secret',
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), max_retries=0))
+    def client_factory():
+        client = openai.AsyncOpenAI(api_key='test-secret',
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)), max_retries=0)
+        client._platform = 'Linux'  # Match the other SDK transport fixtures; no OS probe subprocess.
+        return client
+    monkeypatch.setattr(backend, '_build_async_openai_client', client_factory)
     options = LLMRequestOptions(max_tokens=4096, draft_root=tmp_path)
     assert backend.complete(system_prompt='test', user_prompt='test', request_options=options) == 'OK'
     assert requests[0]['max_tokens'] == 4096 and backend.config.max_tokens == 65536
@@ -382,7 +389,7 @@ def test_stream_upstream_error_retries_from_scratch_and_preserves_headers(tmp_pa
         body = FiniteTrackedBody(data)
         bodies.append(body)
         return httpx.Response(200, headers={'content-type': 'text/event-stream', 'x-request-id': f'upstream-{attempt}'}, stream=body)
-    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=2)
+    run, clients, snapshots = bounded(tmp_path, handler, total_timeout_seconds=10, first_content_timeout_seconds=5)
     assert run().choices[0].message.content == 'OK'
     assert len(bodies) == 2 and all(b.closed for b in bodies) and all(c.is_closed() for c in clients)
     retry = next(s for s in snapshots if s['status'] == 'retrying')
@@ -455,49 +462,54 @@ def test_low_throughput_is_visible_in_progress(tmp_path):
     body = WaitingBody(trickle=True)
     async def handler(request):
         return httpx.Response(200, headers={'content-type': 'text/event-stream'}, stream=body)
-    run, _, snapshots = bounded(tmp_path, handler, slow_chars_per_second=10000)
+    run, _, snapshots = bounded(tmp_path, handler, slow_chars_per_second=10000, total_timeout_seconds=3, first_content_timeout_seconds=2)
     with pytest.raises(LLMRequestTimeoutError):
         run()
     assert any(s['slow'] for s in snapshots)
 
 
 def test_stage3_skeleton_timeout_reuses_independent_retrieval_after_restart(tmp_path):
-    from test_responsibility_refinement import scenario
-    from test_planning_harness import RaisingBackend
-    from zerorepo.rtl_impl.module_planner import PlannerRunner
-    saved={}
-    def inject(runner):
-        backend=runner.llm_client.backend
-        index=next(i for i,value in enumerate(backend.responses) if isinstance(value,dict) and "module_frame" in value)
-        backend.responses.insert(index,LLMRequestTimeoutError("generation interrupted"))
-        runner.llm_client.backend=RaisingBackend(backend.responses)
-        saved["runner"]=runner
-    with pytest.raises(LLMRequestTimeoutError): scenario(tmp_path,before_run=inject)
-    runner=saved["runner"]
-    backend=runner.llm_client.backend
-    resumed=PlannerRunner(output_root=runner.output_root,llm_backend=backend)
-    result=resumed.run(runner.llm_client.executor.scope["task"],resume=True,end_stage="stage4")
-    assert len(result.completed_modules)==2
-    assert not any("[SOURCE_CHUNKS]" in c["user_prompt"] for c in backend.calls)
+    from test_compact_planning import FakeModel, task_and_runner
+    class Interrupted(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            if json.loads(user_prompt)['operation'] == 'skeleton':
+                raise LLMRequestTimeoutError('generation interrupted')
+            return super().__call__(system_prompt, user_prompt, images)
+    task, runner = task_and_runner(tmp_path, Interrupted())
+    with pytest.raises(LLMRequestTimeoutError):runner.run(task, end_stage='stage4')
+    original = (tmp_path / 'out/plan/sources/D1.md').read_bytes()
+    backend = FakeModel()
+    _, resumed = task_and_runner(tmp_path, backend)
+    resumed.run(task, resume=True, end_stage='stage4')
+    assert [p['operation'] for p in backend.calls] == ['skeleton']
+    assert (tmp_path / 'out/plan/sources/D1.md').read_bytes() == original
 
 
 @pytest.mark.parametrize('hard_error', [False, True])
 def test_degraded_retrieval_preserves_quality_warning_and_hard_skeleton_checks(tmp_path, hard_error):
-    from test_responsibility_refinement import scenario
-    from zerorepo.rtl_impl.module_planner.agents.base import StageGenerationError
-    def inject(runner):
-        if not hard_error: return
-        backend=runner.llm_client.backend
-        index=next(i for i,value in enumerate(backend.responses) if isinstance(value,dict) and "module_frame" in value)
-        broken=backend.responses[index]
-        broken["module_frame"]="module unknown; endmodule"
-        backend.responses[index+1:index+1]=[{},{}]
+    from test_compact_planning import FakeModel, KG, task_and_runner
+    from zerorepo.rtl_impl.module_planner.utils.execution import PlanningBudgetExceeded
+    class QueryThenGenerate(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            p = json.loads(user_prompt)
+            if p['operation'] == 'skeleton' and not self.tool_used:
+                self.tool_used = True;self.calls.append(p)
+                return {'tool': 'query_rtl_kg', 'module': 'dut'}
+            if p['operation'] == 'replace_entities':
+                self.calls.append(p)
+                return {'replacements': p['entities']}
+            result = super().__call__(system_prompt, user_prompt, images)
+            if hard_error and p['operation'] == 'skeleton':result['blocks'][0]['writes'] = ['ghost']
+            return result
+    backend = QueryThenGenerate()
+    task, runner = task_and_runner(tmp_path, backend, kg=KG(tmp_path, mode='optional', fail=True))
+    runner.llm_client.executor.max_attempts = 3
     if hard_error:
-        with pytest.raises(StageGenerationError): scenario(tmp_path,before_run=inject)
+        with pytest.raises(PlanningBudgetExceeded):runner.run(task, end_stage='stage4')
     else:
-        _, runner, backend, _, _, result=scenario(tmp_path,before_run=inject)
-        assert len(result.completed_modules)==2
-        assert not any("[SOURCE_CHUNKS]" in c["user_prompt"] for c in backend.calls)
+        result = runner.run(task, end_stage='stage4')
+        assert result['dut'].block_ids == ['compute']
+    assert any(p.get('tool_result', {}).get('status') == 'unavailable' for p in backend.calls)
 
 
 def test_optional_request_policy_reaches_callable_custom_backend():

@@ -15,6 +15,7 @@ Example:
 """
 
 import os
+from zerorepo.config.paths import realbench_root, verilator_bin
 import re
 import shutil
 import subprocess
@@ -26,11 +27,11 @@ import tempfile
 # Path and source configuration
 # ---------------------------------------------------------------------------
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-REALBENCH_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", ".."))
+REALBENCH_ROOT = str(realbench_root())
 SYSTEM_TEST_DIR = os.path.join(
     REALBENCH_ROOT, "e203_hbirdv2", "e203_ifu", "verification"
 )
-CONDA_REALBENCH_BIN = "/home/mokita/miniconda3/envs/realbench/bin"
+CONDA_REALBENCH_BIN = verilator_bin()
 
 TESTBENCH_FILE = "e203_ifu_testbench.sv"
 STIMULUS_FILE = "e203_ifu_stimulus_gen.sv"

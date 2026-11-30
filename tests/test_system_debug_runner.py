@@ -30,6 +30,7 @@ def test_rtl_debug_config_loads_codex_settings_from_main_yaml(monkeypatch: objec
         "ZEROREPO_CODEX_PROFILE",
         "ZEROREPO_CODEX_TIMEOUT",
         "ZEROREPO_CODEX_MULTI_AGENT",
+        "ZEROREPO_CODEX_USE_LLM_CONFIG",
     ):
         monkeypatch.delenv(name, raising=False)
     root = Path(__file__).resolve().parents[1]
@@ -37,7 +38,8 @@ def test_rtl_debug_config_loads_codex_settings_from_main_yaml(monkeypatch: objec
     debug = RtlDebugConfig.from_mapping(config["rtl_debug"], openai_config=OpenAIConfig())
     assert debug.backend == "codex"
     assert debug.max_trials == 30
-    assert debug.codex_profile == "proxy-a"
+    assert debug.codex_profile == ""
+    assert debug.codex_use_llm_config is True
     assert debug.codex_model == ""
     assert debug.codex_timeout == 10800
     assert debug.codex_multi_agent is False
@@ -462,7 +464,8 @@ def test_system_debug_runner_invokes_repo_react_on_failure_and_syncs_generated(t
     assert "assign y = 1'b1;" in (artifact_dir(workspace, "merged") / "top.v").read_text(encoding="utf-8")
 
 
-def test_system_debug_runner_dispatches_to_task_scoped_codex_backend(tmp_path: Path, monkeypatch: object) -> None:
+@pytest.mark.parametrize("use_shared_llm", [False, True])
+def test_system_debug_runner_dispatches_to_task_scoped_codex_backend(tmp_path: Path, monkeypatch: object, use_shared_llm: bool) -> None:
     top_module = "top"
     _write_system_oracle(
         tmp_path,
@@ -477,13 +480,18 @@ def test_system_debug_runner_dispatches_to_task_scoped_codex_backend(tmp_path: P
         config=RtlDebugConfig(
             backend="codex",
             oracle_root=str(tmp_path / "oracle"),
-            openai_config=None,
+            codex_use_llm_config=use_shared_llm,
+            openai_config=OpenAIConfig(model="deepseek-flash", base_url="https://api.deepseek.com", api_key="test-only-key") if use_shared_llm else None,
         ),
         workspace_root=workspace,
         output_root=tmp_path / "outputs",
     )
 
     def fake_codex_run(self: object, descriptor: object, **_kwargs: object) -> RepoReActResult:
+        assert (self.llm_config is not None) is use_shared_llm
+        if use_shared_llm:
+            assert self.llm_config.model == "deepseek-flash"
+            assert self.profile == "zerorepo-llm"
         task_root = getattr(descriptor, "task_root")
         spec_root = getattr(descriptor, "spec_root")
         merged_root = getattr(descriptor, "merged_root")

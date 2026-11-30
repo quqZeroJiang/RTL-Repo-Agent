@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from zerorepo.rtl_impl.module_planner.agents.stage6_merge_agent import Stage6MergeAgent
+from zerorepo.rtl_impl.module_planner.agents.stage6_merge_agent import assembly_issues
+from zerorepo.rtl_impl.module_planner.schemas.compact import Skeleton, Block
 from zerorepo.rtl_impl.rtl_kg import RTLKgService
 
 
@@ -57,7 +58,7 @@ endmodule
     assert any(edge.get("type") == "DRIVES" and str(edge.get("target_uid")).endswith(":y:top.v") for edge in edges)
 
 
-def test_stage6_rejects_unpacked_arrays_and_generate() -> None:
+def test_stage6_reports_ast_limitations_without_blanket_construct_bans() -> None:
     code = """module top(input clk, output y);
   wire [7:0] a [0:3][0:3];
   genvar i;
@@ -67,8 +68,12 @@ def test_stage6_rejects_unpacked_arrays_and_generate() -> None:
   assign y = a[0][0][0];
 endmodule
 """
-    agent = object.__new__(Stage6MergeAgent)
-    errors = agent._validate_raw_module(code, "top")
-
-    assert any("unpacked array" in error for error in errors)
-    assert any("generate/genvar" in error for error in errors)
+    skeleton = Skeleton(header='module top(input clk, output y);',
+        declarations='wire [7:0] a [0:3][0:3];\ngenvar i;',
+        blocks=[Block(id='body', kind='combinational', goal='Drive constant output', writes=['a', 'y'])])
+    errors, report = assembly_issues(code, skeleton, 'top')
+    # A parser limitation is retained as assembly evidence for the single merge
+    # attempt and unified compiler. No blanket ban on legal Verilog constructs.
+    assert report.analysis_mode == 'ast'
+    assert any('Generate constructs require elaboration' in item for item in report.diagnostics)
+    assert not any('unpacked array' in item or 'generate/genvar' in item for item in errors)

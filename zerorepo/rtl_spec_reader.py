@@ -18,6 +18,22 @@ DEFAULT_RTL_DATASET_DIR = Path(__file__).parent.parent / "rtl_dataset"
 DEFAULT_RTL_OUTPUT_DIR = Path.cwd() / "rtl_outputs"
 
 
+def public_testbench_top(spec_file: Path) -> Optional[str]:
+    """Read the explicit DUT instance in adjacent public TBs, never an implementation."""
+    spec_file = Path(spec_file)
+    if not spec_file.is_file():return None
+    benches = sorted((spec_file.parent / 'verify_test').glob('*testbench.sv'))
+    if not benches:return None
+    from zerorepo.rtl_impl.rtl_kg.structure import parse_modules
+    names = set()
+    for bench in benches:
+        for module in parse_modules(bench.read_text(encoding='utf-8')):
+            for instance in module['instances']:
+                if instance['name'] in {'dut', 'u_dut'} or re.fullmatch(r'top_module\d*', instance['name']):
+                    names.add(instance['module_ref'])
+    return next(iter(names)) if len(names) == 1 else None
+
+
 @dataclass
 class RTLProjectSpec:
     """RTL 项目规格数据类"""

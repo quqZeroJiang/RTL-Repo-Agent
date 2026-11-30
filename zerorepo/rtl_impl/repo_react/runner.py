@@ -1,4 +1,5 @@
 from __future__ import annotations
+from zerorepo.rtl_impl.debug_agent.investigation import HYPOTHESIS_FIELDS, PROBE_FIELDS
 
 from zerorepo.rtl_impl.artifact_layout import artifact_dir
 
@@ -101,9 +102,13 @@ class RepoReActRunner:
         "query_rtl_kg",
         "read_module_semantics",
         "trace_signal_cause",
+        "get_signal_investigation",
+        "record_debug_hypothesis",
         "read_long_term_memory",
         "list_vcd_signals",
         "probe_vcd",
+        "read_wave_observation",
+        "read_debug_evidence",
         "run_check",
     }
     ACTION_TOOLS = {"apply_patch", "replace_block", "record_correction"}
@@ -248,12 +253,23 @@ class RepoReActRunner:
             ),
         )
         toolkit.register_tool_function(
+            self.record_debug_hypothesis,
+            json_schema=_tool_schema("record_debug_hypothesis", "Record an optional revision-bound hypothesis and cite observations; agent assessments are interpretations.",
+                                     HYPOTHESIS_FIELDS, ["investigation_id"]),
+        )
+        toolkit.register_tool_function(
+            self.get_signal_investigation,
+            json_schema=_tool_schema("get_signal_investigation", "Read revision-bound investigation paths and candidates.",
+                {"investigation_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+                ["investigation_id"]),
+        )
+        toolkit.register_tool_function(
             self.trace_signal_cause,
             json_schema=_tool_schema(
                 "trace_signal_cause",
                 (
                     "Trace one signal through direct drivers in one module, sample its VCD evidence, "
-                    "and expose Instance/Port boundary candidates without recursive traversal. "
+                    "and expose Instance/Port boundaries in step or bounded cone mode. "
                     "When a frontier is traceable, recommended_next_call is the preferred exact next one-hop trace."
                 ),
                 {
@@ -262,6 +278,12 @@ class RepoReActRunner:
                     "time": {"type": ["integer", "null"]},
                     "expected_value": {"type": ["string", "null"]},
                     "max_candidates": {"type": "integer"},
+                    "hierarchy_path": {"type": ["string", "null"]},
+                    "bit_range": {"type": ["array", "null"], "items": {"type": "integer"}},
+                    "mode": {"type": "string", "enum": ["step", "cone"]},
+                    "max_depth": {"type": "integer"}, "max_nodes": {"type": "integer"},
+                    "sampling_mode": {"type": "string", "enum": ["auto", "stable", "edge_active"]},
+                    "investigation_id": {"type": ["string", "null"]},
                     **READONLY_TRACE_INTENT_FIELDS,
                 },
                 ["module_name", "signal_name"],
@@ -309,11 +331,20 @@ class RepoReActRunner:
                     "edge": {"type": ["string", "null"]},
                     "mode": {"type": "string", "enum": ["sample", "changes"]},
                     "max_rows": {"type": "integer"},
+                    **PROBE_FIELDS,
                     **READONLY_TRACE_INTENT_FIELDS,
                 },
                 ["signals"],
             ),
         )
+        toolkit.register_tool_function(self.read_debug_evidence, json_schema=_tool_schema(
+            "read_debug_evidence", "Read full JSON pages for a summarized tool result.",
+            {"evidence_id": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}},
+            ["evidence_id"]))
+        toolkit.register_tool_function(self.read_wave_observation, json_schema=_tool_schema(
+            "read_wave_observation", "Page raw rows from an observation for the active revision.",
+            {"observation_id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+            ["observation_id"]))
         toolkit.register_tool_function(
             self.run_check,
             json_schema=_tool_schema(
@@ -483,6 +514,11 @@ class RepoReActRunner:
             memory=InMemoryMemory(),
             max_iters=20,
         )
+        # A syntax-only task ends at independently verified syntax success.
+        # Do not wait for another model turn or launch functional repairs.
+        self._agent.verified_goal_reached = lambda: bool(
+            self._state is not None and self._state.input.repair_mode == "syntax"
+            and self._state.last_sim.is_pass and self._state.last_sim.mismatch_count == 0)
 
     def reset(self) -> None:
         clear_memory_safely(self._agent)
@@ -702,6 +738,8 @@ class RepoReActRunner:
         self._state.journal.append_jsonl("decision_trace.jsonl", row)
 
     def _tool_response(self, name: str, payload: dict[str, Any], trace_meta: dict[str, Any] | None = None) -> ToolResponse:
+        if name in {"query_rtl_kg", "run_check"} and getattr(self, "_tools", None) is not None:
+            payload = self._require_tools().compact_debug_result(payload, name)
         from zerorepo.rtl_impl.process_observer import emit_public
         intent=(trace_meta or {}).get('intent',{})
         if isinstance(intent,dict):
@@ -746,6 +784,8 @@ class RepoReActRunner:
         return self._context_router
 
     def _readonly_budget_exceeded_response(self, tool_name: str) -> ToolResponse | None:
+        if self._state is not None and self._state.input.diagnosis_policy == 'kg_guided':
+            return None
         if self._readonly_calls_since_action < self._max_readonly_calls_since_action:
             return None
         payload: dict[str, Any] = {
@@ -773,6 +813,8 @@ class RepoReActRunner:
         return None
 
     def _initial_trace_gate_response(self, tool_name: str) -> ToolResponse | None:
+        if getattr(getattr(self, '_state', None), 'input', None) is not None and self._state.input.diagnosis_policy == 'kg_guided':
+            return None
         required = getattr(self, "_required_initial_trace_call", {})
         if (
             not isinstance(required, dict)
@@ -1389,6 +1431,20 @@ class RepoReActRunner:
             },
         )
 
+    async def record_debug_hypothesis(self, investigation_id: str, statement: str = "", target_node_ids=None,
+                                      predicted_observation: str = "", observation_ids=None,
+                                      assessment: str = "proposed", hypothesis_id=None) -> ToolResponse:
+        result = await asyncio.to_thread(self._require_tools().record_debug_hypothesis, investigation_id,
+            statement, target_node_ids, predicted_observation, observation_ids, assessment, hypothesis_id)
+        return self._tool_response("record_debug_hypothesis", result)
+
+    async def get_signal_investigation(self, investigation_id: str, offset: int = 0, limit: int = 100) -> ToolResponse:
+        blocked = self._readonly_budget_exceeded_response("get_signal_investigation")
+        if blocked is not None:
+            return blocked
+        result = await asyncio.to_thread(self._require_tools().get_signal_investigation, investigation_id, offset, limit)
+        return self._tool_response("get_signal_investigation", result)
+
     async def trace_signal_cause(
         self,
         module_name: str,
@@ -1399,6 +1455,10 @@ class RepoReActRunner:
         purpose: str = "",
         question: str = "",
         expected_evidence: str = "",
+        *,
+        hierarchy_path: str | None = None, bit_range: list[int] | None = None,
+        mode: str = "step", max_depth: int = 3, max_nodes: int = 100,
+        sampling_mode: str = "auto", investigation_id: str | None = None,
     ) -> ToolResponse:
         """Trace one module-local signal cause and its Instance/Port boundaries."""
         blocked = self._readonly_budget_exceeded_response("trace_signal_cause")
@@ -1424,6 +1484,9 @@ class RepoReActRunner:
             time,
             expected_value,
             max_candidates,
+            hierarchy_path=hierarchy_path, bit_range=bit_range, mode=mode,
+            max_depth=max_depth, max_nodes=max_nodes, sampling_mode=sampling_mode,
+            investigation_id=investigation_id,
         )
         matched_initial_trace = self._matches_required_initial_trace(args)
         matched_post_patch_trace = self._matches_pending_post_patch_trace(args)
@@ -1602,6 +1665,20 @@ class RepoReActRunner:
             },
         )
 
+    async def read_debug_evidence(self, evidence_id: str, offset: int = 0, max_chars: int = 12000) -> ToolResponse:
+        blocked = self._readonly_budget_exceeded_response("read_debug_evidence")
+        if blocked is not None:
+            return blocked
+        result = await asyncio.to_thread(self._require_tools().read_debug_evidence, evidence_id, offset, max_chars)
+        return self._tool_response("read_debug_evidence", result)
+
+    async def read_wave_observation(self, observation_id: str, offset: int = 0, limit: int = 80) -> ToolResponse:
+        blocked = self._readonly_budget_exceeded_response("read_wave_observation")
+        if blocked is not None:
+            return blocked
+        result = await asyncio.to_thread(self._require_tools().read_wave_observation, observation_id, offset, limit)
+        return self._tool_response("read_wave_observation", result)
+
     async def probe_vcd(
         self,
         signals: list[str],
@@ -1613,6 +1690,7 @@ class RepoReActRunner:
         purpose: str = "",
         question: str = "",
         expected_evidence: str = "",
+        *, investigation_id: str | None = None, hypothesis_id: str | None = None, detail: str = "auto",
     ) -> ToolResponse:
         """Sample VCD signals at a time or over a time window with optional edge filtering."""
         blocked = self._readonly_budget_exceeded_response("probe_vcd")
@@ -1638,6 +1716,7 @@ class RepoReActRunner:
             edge,
             mode,
             max_rows,
+            investigation_id=investigation_id, hypothesis_id=hypothesis_id, purpose=purpose, detail=detail,
         )
         self._record_route_read_if_recommended("probe_vcd", {"signals": signals, "time": time, "time_range": time_range, "edge": edge, "mode": mode})
         return self._tool_response(
@@ -1910,6 +1989,8 @@ class RepoReActRunner:
         self._initial_dut_instance = str(report.get("dut_instance") or "")
         divergence_report = report.get("first_divergence")
         divergence_report = divergence_report if isinstance(divergence_report, dict) else {}
+        if self._state is not None:
+            self._state.last_divergence_summary = divergence_report
         first = (
             divergence_report.get("first_divergence")
             if divergence_report.get("status") in {"ok", "stable_values_match_but_tb_edge_mismatch"}
@@ -1977,6 +2058,8 @@ class RepoReActRunner:
         agent_turns = 0
         initial_trace = self._build_initial_trace(inp)
         state.last_trace_summary = initial_trace
+        if inp.diagnosis_policy == 'kg_guided':
+            initial_trace['investigation'] = self._tools.ensure_signal_investigation()
         required_initial_trace = (
             initial_trace.get("arguments")
             if initial_trace.get("required_next_tool") == "trace_signal_cause"
@@ -2018,6 +2101,16 @@ class RepoReActRunner:
             memory_snapshot=memory_brief,
             context_pack=context_pack,
         )
+        if inp.diagnosis_policy == 'kg_guided':
+            first_prompt += (
+                '\nFollow the automatic investigation frontier across explicit instances and assignments. '
+                'Use optional record_debug_hypothesis and focused probe_vcd(purpose=...) to distinguish hypotheses, '
+                'then cite observation IDs when updating assessments. Reuse observations; return to structural '
+                'tracing or focused spec/skeleton/plan context when probing adds no evidence. '
+                'Large collections of waveform samples can encourage mismatch fitting; use values to locate '
+                'a faulty dependency, branch or timing rule and derive corrected behavior from the spec or algorithm. '
+                'detail="full" preserves raw waveform access. These are soft suggestions, never patch prerequisites. '
+                'Mismatch reduction alone does not confirm a root cause.\n')
         journal.write_json(
             "initial_context.json",
             {"prompt": first_prompt, "trace_summary": initial_trace, "context_pack": context_pack},

@@ -29,6 +29,7 @@ from zerorepo.rtl_impl.repo_react.tools import (
 from zerorepo.rtl_impl.rtl_kg import RTLKgService
 
 from .schemas import CodexDebugRunDescriptor
+from .policy import run_budget, functional_result_available, verification
 
 
 SessionPhase = Literal["clean_accepted", "dirty_unvalidated", "pending_validated"]
@@ -80,6 +81,7 @@ class CodexDebugSession:
         logger: logging.Logger | None = None,
     ) -> None:
         self.descriptor = descriptor
+        self.autonomous = descriptor.verification_backend == 'trusted_case'
         self.process_sink=None
         if descriptor.process_event_spool:
             from zerorepo.rtl_impl.process_events import JsonlProcessEventSink
@@ -123,6 +125,9 @@ class CodexDebugSession:
         self._spec_manifest = self._manifest(self.spec_root, allow_symlinks=False)
         self._validate_merged_tree()
         persisted = self._load_persistent_state()
+        if self.autonomous:
+            descriptor = descriptor.model_copy(update={'max_validation_trials': run_budget(descriptor, persisted)})
+            self.descriptor = descriptor
         if persisted is None:
             self._replace_tree(self.merged_root, self.baseline_rtl_root)
             self.accepted_manifest = self._manifest(self.merged_root, allow_symlinks=False)
@@ -162,6 +167,7 @@ class CodexDebugSession:
         initial_first_fail = _extract_first_fail_time(initial_sim_output)
         self.journal = RepoReActJournal(self.journal_root)
         repo_input = RepoReActInput(
+            diagnosis_policy=descriptor.diagnosis_policy,
             module_name=descriptor.planner_module_name,
             top_module=descriptor.top_module,
             repair_scope="repo",
@@ -197,8 +203,15 @@ class CodexDebugSession:
                 sim_output_path=str(self.debug_workdir / "initial_sim_output.json"),
             ),
             last_sim_output=initial_sim_output,
+            autonomous_debug=self.autonomous,
         )
         self.tools = RepoReActTools(self.state)
+        initial_verification = verification({'sim_completed': functional_result_available(initial_sim_output),
+                                             'is_pass': bool((persisted or {}).get('accepted_sim', {}).get('is_pass'))})
+        self._accepted_verification = dict((persisted or {}).get('accepted_verification') or initial_verification)
+        self._current_verification = dict(self._accepted_verification)
+        self._baseline_investigation_id = str((persisted or {}).get('baseline_investigation_id') or '')
+        self.state.active_investigation_id = self._baseline_investigation_id
         if persisted is None:
             self.accepted_sim = self.state.last_sim.model_copy(deep=True)
             self.accepted_sim_output = initial_sim_output
@@ -217,6 +230,15 @@ class CodexDebugSession:
             self.initial_trace_completed = bool(persisted.get("initial_trace_observed"))
             self._restore_artifacts(self.baseline_artifact_root)
             self._restore_state_from_baseline_artifacts()
+        from zerorepo.rtl_impl.debug_agent.investigation import dynamic_evidence_available
+        self.state.dynamic_evidence_available = bool((persisted or {}).get(
+            'accepted_dynamic_evidence_available', dynamic_evidence_available(initial_sim_output, self.debug_workdir / 'wave.vcd')))
+        if self.autonomous and not self._accepted_verification['metrics_available']:
+            self.state.dynamic_evidence_available = False
+            self.state.last_sim = SimSnapshot(is_pass=False)
+            self.accepted_sim = self.state.last_sim.model_copy(deep=True)
+        self._baseline_dynamic_available = self.state.dynamic_evidence_available
+        self._ensure_investigation()
         self._write_status()
 
     # ------------------------------------------------------------------
@@ -285,7 +307,7 @@ class CodexDebugSession:
             self.validation_trials=max(self.validation_trials,self.descriptor.validation_trial_offset)
         self.accepted_actions = max(0, int(counters.get("accepted_actions") or 0))
         self.baseline_revision = max(0, int(value.get("baseline_revision") or 0))
-        if self.validation_trials > self.descriptor.max_validation_trials:
+        if not self.autonomous and self.validation_trials > self.descriptor.max_validation_trials:
             raise ValueError("Persisted validation trials exceed the configured budget")
         last_validation = value.get("last_validation")
         self.last_validation = dict(last_validation) if isinstance(last_validation, dict) else {}
@@ -387,12 +409,14 @@ class CodexDebugSession:
                 runtime_top_module=self.state.input.top_module or self.state.input.module_name,
                 kg_service=self.kg_service,
                 kg_hop_depth=self.state.input.kg_hop_depth,
+                rtl_root=self.state.input.rtl_root,
             )
         except Exception as exc:  # noqa: BLE001
             report = {"trace_error": f"{type(exc).__name__}: {exc}"}
         self._atomic_write_json(self.debug_workdir / "trace_report.json", report)
         divergence = report.get("first_divergence") if isinstance(report, dict) else {}
         divergence = divergence if isinstance(divergence, dict) else {}
+        self.state.last_divergence_summary = divergence
         first = divergence.get("first_divergence") if isinstance(divergence.get("first_divergence"), dict) else {}
         required: dict[str, Any] = {}
         if first.get("signal") not in (None, "") and first.get("time") is not None:
@@ -456,6 +480,8 @@ class CodexDebugSession:
                 "message": "RTL changed after the last validation; call validate_rtl_changes(action='evaluate').",
             }
         if phase == "pending_validated" and self.candidate is not None and not self.candidate.sim_completed:
+            if self.autonomous and tool == 'trace_signal_cause':
+                return None  # Static tracing does not need simulation evidence.
             return {
                 "status": "candidate_dynamic_evidence_unavailable",
                 "tool": tool,
@@ -508,7 +534,12 @@ class CodexDebugSession:
             "last_validation": self.last_validation,
             "initial_trace_hint": self.required_initial_trace,
             "initial_trace_observed": self.initial_trace_completed,
+            "baseline_investigation_id": getattr(self, '_baseline_investigation_id', ''),
+            "accepted_dynamic_evidence_available": getattr(self, '_baseline_dynamic_available', True),
         }
+        if self.autonomous:
+            payload['max_validation_trials'] = self.descriptor.max_validation_trials
+            payload['accepted_verification'] = self._accepted_verification
         self._atomic_write_json(self.session_state_path, payload)
 
     @staticmethod
@@ -537,7 +568,19 @@ class CodexDebugSession:
             blocked = self._consume_read("read_module_semantics")
             if blocked:
                 return blocked
+            self._sync_trace_revision()
             max_chars = max(1000, min(int(max_chars), 40000))
+            focus_source = 'explicit'
+            if self.autonomous and focus_signals is None and focus_blocks is None:
+                investigation = self.tools._investigation_store().read(self.state.active_investigation_id)
+                nodes = investigation.get('nodes', []) + investigation.get('frontier', [])
+                if investigation.get('revision') != self.tools._investigation_support().revision():
+                    nodes = []
+                focus_signals = list(dict.fromkeys(n['signal'] for n in nodes
+                                                 if n.get('module') == module_name and n.get('signal')))[:8]
+                focus_source = 'investigation' if focus_signals else 'module_summary'
+                if not focus_signals:
+                    max_chars = min(max_chars, 4000)
             result = self.tools.read_module_semantics(
                 module_name,
                 sections,
@@ -545,6 +588,14 @@ class CodexDebugSession:
                 focus_blocks,
                 max_chars,
             )
+            if self.autonomous:
+                result.setdefault('focus_applied', {})['source'] = focus_source
+                if focus_source == 'module_summary':
+                    for key in ('spec_fragments', 'skeleton_blocks', 'plan_subtasks', 'editable_rtl_blocks',
+                                'block_alignment', 'implementation_associations'):
+                        if len(result.get(key, [])) > 3:
+                            result[key] = result[key][:3]
+                            result['truncated'] = True
             result["rtl_revision"] = {
                 **self._evidence_revision(),
                 "workspace_phase": self._phase(),
@@ -563,14 +614,15 @@ class CodexDebugSession:
             blocked = self._consume_read("query_rtl_kg")
             if blocked:
                 return blocked
+            self._sync_trace_revision()
             result = self.tools.query_rtl_kg(query_type, module_name, signal_name, instance_name)
             result["kg_revision"] = {
                 "baseline_revision": self.baseline_revision,
-                "stale_for_candidate": self._phase() != "clean_accepted",
+                "stale_for_candidate": self._phase() != "clean_accepted" and result.get('structure_source') != 'candidate_overlay',
             }
             if self.kg_error:
                 result["kg_error"] = self.kg_error
-            return self._public_result(result)
+            return self._public_result(self.tools.compact_debug_result(self._public_result(result), "query_rtl_kg"))
 
     def trace_signal_cause(
         self,
@@ -579,12 +631,22 @@ class CodexDebugSession:
         time: int | None = None,
         expected_value: str | None = None,
         max_candidates: int = 5,
+        *, hierarchy_path: str | None = None, bit_range: list[int] | None = None,
+        mode: str = 'step', max_depth: int = 3, max_nodes: int = 100,
+        sampling_mode: str = 'auto', investigation_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock, self._verification_context(), self._process_context():
             blocked = self._consume_read("trace_signal_cause") or self._dynamic_evidence_guard("trace_signal_cause")
             if blocked:
                 return blocked
-            result = self.tools.trace_signal_cause(module_name, signal_name, time, expected_value, max_candidates)
+            self._sync_trace_revision()
+            options = dict(hierarchy_path=hierarchy_path, bit_range=bit_range, mode=mode,
+                           max_depth=max_depth, max_nodes=max_nodes, sampling_mode=sampling_mode,
+                           investigation_id=investigation_id)
+            result = self.tools.trace_signal_cause(module_name, signal_name, time, expected_value, max_candidates, **options)
+            if self._phase() == 'clean_accepted' and result.get('investigation_id'):
+                self._baseline_investigation_id = result['investigation_id']
+                self._persist_session_state()
             if self.required_initial_trace and not self.initial_trace_completed:
                 requested = {
                     "module_name": module_name,
@@ -603,7 +665,22 @@ class CodexDebugSession:
                         "status": "available",
                         "arguments": required,
                     }
-            result["evidence_revision"] = self._evidence_revision()
+            result.setdefault("evidence_revision", self._evidence_revision())
+            return self._public_result(result)
+
+    def _sync_trace_revision(self) -> None:
+        wave = self.debug_workdir / 'wave.vcd'
+        self.state.evidence_revision = {**self._evidence_revision(),
+            'wave_sha256': _sha256_file(wave) if wave.is_file() else '',
+            'sim_sha256': _sha256_bytes(self.state.last_sim_output.encode())}
+
+    def get_signal_investigation(self, investigation_id: str, offset: int = 0, limit: int = 100):
+        with self._lock, self._verification_context(), self._process_context():
+            self._consume_read('get_signal_investigation')
+            self._sync_trace_revision()
+            result = self.tools.get_signal_investigation(investigation_id, offset, limit)
+            if self._phase() == 'dirty_unvalidated':
+                result['stale'] = True
             return self._public_result(result)
 
     def list_vcd_signals(self, pattern: str = "", scope: str = "", limit: int = 100) -> dict[str, Any]:
@@ -623,14 +700,34 @@ class CodexDebugSession:
         edge: str | None = None,
         mode: Literal["sample", "changes"] = "sample",
         max_rows: int = 80,
+        *, investigation_id: str | None = None, hypothesis_id: str | None = None,
+        purpose: str = "", detail: str = "auto",
     ) -> dict[str, Any]:
         with self._lock, self._verification_context(), self._process_context():
             blocked = self._consume_read("probe_vcd") or self._dynamic_evidence_guard("probe_vcd")
             if blocked:
                 return blocked
-            result = self.tools.probe_vcd(signals, time, time_range, edge, mode, max(1, min(int(max_rows), 500)))
-            result["evidence_revision"] = self._evidence_revision()
+            self._sync_trace_revision()
+            result = self.tools.probe_vcd(signals, time, time_range, edge, mode, max(1, min(int(max_rows), 500)),
+                investigation_id=investigation_id, hypothesis_id=hypothesis_id, purpose=purpose, detail=detail)
+            result.setdefault("evidence_revision", self._evidence_revision())
             return self._public_result(result)
+
+    def read_debug_evidence(self, evidence_id: str, offset: int = 0, max_chars: int = 12000):
+        with self._lock, self._verification_context(), self._process_context():
+            blocked = self._consume_read("read_debug_evidence")
+            if blocked:
+                return blocked
+            self._sync_trace_revision()
+            return self._public_result(self.tools.read_debug_evidence(evidence_id, offset, max_chars))
+
+    def read_wave_observation(self, observation_id: str, offset: int = 0, limit: int = 80):
+        with self._lock, self._verification_context(), self._process_context():
+            blocked = self._consume_read("read_wave_observation") or self._dynamic_evidence_guard("read_wave_observation")
+            if blocked:
+                return blocked
+            self._sync_trace_revision()
+            return self._public_result(self.tools.read_wave_observation(observation_id, offset, limit))
 
     def run_check(
         self,
@@ -654,15 +751,45 @@ class CodexDebugSession:
                 dynamic_block = self._dynamic_evidence_guard("run_check")
                 if dynamic_block:
                     return dynamic_block
+            if self.autonomous and mode == 'top_sim':
+                self.state.last_divergence_summary = {}
+                self.state.last_signal_trace = {}
+                self.state.last_trace_summary = {}
+                for name in ('trace_report.json', 'initial_sim_output.json'):
+                    (self.debug_workdir / name).unlink(missing_ok=True)
             window = tuple(time_window) if time_window is not None else None
             result = self.tools.run_check(mode, None, signals, window)
             if mode == "top_sim" and self._phase() == "clean_accepted":
+                if self.autonomous:
+                    completed = functional_result_available(self.state.last_sim_output)
+                    self._current_verification = verification({'sim_completed': completed,
+                                                               'is_pass': self.state.last_sim.is_pass})
+                    self._accepted_verification = dict(self._current_verification)
+                    result.update(self._current_verification)
+                    if not completed:
+                        self.state.last_sim = SimSnapshot(is_pass=False)
+                        result.update(is_pass=False, mismatch_count=None, first_fail_time=None)
                 self.accepted_sim = self.state.last_sim.model_copy(deep=True)
                 self.accepted_sim_output = self.state.last_sim_output
+                from zerorepo.rtl_impl.debug_agent.investigation import dynamic_evidence_available
+                self.state.dynamic_evidence_available = dynamic_evidence_available(self.state.last_sim_output, self.debug_workdir / 'wave.vcd')
+                self._baseline_dynamic_available = self.state.dynamic_evidence_available
+                self._ensure_investigation()
                 self._snapshot_artifacts(self.baseline_artifact_root)
                 self._write_status()
             result["evidence_revision"] = self._evidence_revision()
-            return self._public_result(result)
+            if self.descriptor.diagnosis_policy == 'kg_guided':
+                result['investigation'] = self._ensure_investigation()
+            return self._public_result(self.tools.compact_debug_result(self._public_result(result), "run_check"))
+
+    def record_debug_hypothesis(self, investigation_id, statement="", target_node_ids=None,
+                                predicted_observation="", observation_ids=None,
+                                assessment="proposed", hypothesis_id=None):
+        with self._lock, self._verification_context(), self._process_context():
+            self._consume_read('record_debug_hypothesis')
+            self._sync_trace_revision()
+            return self._public_result(self.tools.record_debug_hypothesis(investigation_id, statement,
+                target_node_ids, predicted_observation, observation_ids, assessment, hypothesis_id))
 
     # ------------------------------------------------------------------
     # Transactional validation
@@ -695,12 +822,14 @@ class CodexDebugSession:
     ) -> dict[str, Any]:
         with self._lock, self._verification_context(), self._process_context():
             if action == "evaluate":
-                return self._evaluate_changes(reason=reason, expected_effect=expected_effect)
+                return self._public_result(self.tools.compact_debug_result(
+                    self._evaluate_changes(reason=reason, expected_effect=expected_effect), "validate_rtl_changes"))
             if action == "accept":
                 return self._accept_candidate(candidate_id)
             return self._rollback_candidate(candidate_id)
 
     def _evaluate_changes(self, *, reason: str, expected_effect: str) -> dict[str, Any]:
+        parent_investigation = self.state.active_investigation_id
         if not self._spec_unchanged():
             return {
                 "status": "security_violation",
@@ -716,10 +845,18 @@ class CodexDebugSession:
                 "restored": True,
             }
         if current_manifest == self.accepted_manifest:
-            self.candidate = None
+            if self.autonomous and self.candidate is not None:
+                self._restore_baseline()
+            else:
+                self.candidate = None
             if self.memory_adapter:
                 self.memory_adapter.observe('no_changes', {}, '', 'unverified')
             return {"status": "no_changes", "baseline_revision": self.baseline_revision}
+        if self.autonomous and self.candidate is not None and current_manifest == self.candidate.evaluated_manifest and self.candidate.result:
+            cached = {**self.candidate.result, 'cached': True}
+            if self.descriptor.diagnosis_policy == 'kg_guided':
+                cached['investigation'] = self._investigation_summary()
+            return self._public_result(cached)
         if self.validation_trials >= self.descriptor.max_validation_trials:
             return {
                 "status": "validation_budget_exhausted",
@@ -760,7 +897,16 @@ class CodexDebugSession:
                 "first_fail_time": before_snapshot.first_fail_time,
             },
         }
+        if self.autonomous:
+            result['before'].update(self._accepted_verification)
+            if not self._accepted_verification['metrics_available']:
+                result['before'].update(is_pass=False, mismatch_count=None, first_fail_time=None)
         try:
+            if self.autonomous:
+                for name in ('wave.vcd', 'trace_report.json', 'debug_sim_output.json', 'initial_sim_output.json'):
+                    (self.debug_workdir / name).unlink(missing_ok=True)
+                self.state.last_divergence_summary = {}
+                self.state.last_trace_summary = {}
             lint_ok, lint_output = check_syntax(
                 str(candidate_top_rtl),
                 top_module=self.state.input.top_module or self.state.input.module_name,
@@ -779,9 +925,16 @@ class CodexDebugSession:
             else:
                 from zerorepo.rtl_impl.debug_agent.system_debug_runner import bind_reviewer
                 validation_reviewer = bind_reviewer(self.reviewer,candidate_rtl_root,self.debug_workdir)
+                # A failed/timeout run must not inherit the preceding revision's VCD.
+                (self.debug_workdir / 'wave.vcd').unlink(missing_ok=True)
                 is_pass, mismatch_count, sim_output = validation_reviewer.review()
+                from zerorepo.rtl_impl.debug_agent.investigation import dynamic_evidence_available
+                self.state.dynamic_evidence_available = dynamic_evidence_available(sim_output, self.debug_workdir / 'wave.vcd')
+                self.state.last_divergence_summary = {}
                 check_completed=True
                 sim_completed=True
+                if self.autonomous:
+                    sim_completed = functional_result_available(sim_output)
                 check_scope='functional'
                 if self.descriptor.verification_backend=='custom_hdl':
                     report=getattr(validation_reviewer,'last_report',None) or {}
@@ -803,6 +956,7 @@ class CodexDebugSession:
                 trace_error = None
                 if not is_pass and int(mismatch_count) > 0:
                     try:
+                        self._sync_trace_revision()
                         report = self.tools._refresh_trace(sim_output)  # noqa: SLF001 - shared debug primitive
                         trace_summary = self.tools._trace_summary(report)  # noqa: SLF001
                         self.state.last_trace_summary = trace_summary
@@ -835,6 +989,30 @@ class CodexDebugSession:
                 }
             )
             self.candidate.sim_completed = False
+        self.state.active_investigation_id = ''
+        if self.autonomous:
+            self._current_verification = verification(result)
+            result.update(self._current_verification)
+        if not result.get('sim_completed'):
+            self.state.dynamic_evidence_available = False
+            self.state.last_divergence_summary = {}
+            self.state.last_trace_summary = {}
+            for name in ('wave.vcd', 'trace_report.json'):
+                (self.debug_workdir / name).unlink(missing_ok=True)
+            if self.autonomous:
+                if result.get('status') == 'lint_failed':
+                    self.state.last_sim_output = json.dumps({'stdout': '', 'stderr': lint_output})
+                elif result.get('status') == 'validation_error':
+                    self.state.last_sim_output = json.dumps({'stdout': '', 'stderr': result['error']})
+                elif result.get('status') == 'verifier_unavailable':
+                    self.state.last_sim_output = json.dumps({'stdout': '', 'stderr': 'Verifier unavailable for this candidate'})
+                self.state.last_sim = SimSnapshot(is_pass=False)
+                result.update(is_pass=False, mismatch_count=None, first_fail_time=None, metric_delta=None)
+                (self.debug_workdir / 'debug_sim_output.json').write_text(self.state.last_sim_output)
+            else:
+                self.state.last_sim_output = json.dumps({'stdout': '', 'stderr': 'No simulation evidence for this candidate'})
+        if self.descriptor.diagnosis_policy == 'kg_guided':
+            result['investigation'] = self._ensure_investigation(parent_id=parent_investigation)
         self._snapshot_artifacts(candidate_artifact_root)
         self.candidate.artifact_root = candidate_artifact_root
         self.candidate.result = dict(result)
@@ -865,12 +1043,15 @@ class CodexDebugSession:
         return self._public_result(result)
 
     def _accept_candidate(self, candidate_id: str | None) -> dict[str, Any]:
+        parent_investigation = self.state.active_investigation_id
+        if self.autonomous and not self._spec_unchanged():
+            return {'status': 'security_violation', 'reason': 'Read-only spec changed after evaluation'}
         error = self._candidate_resolution_error(candidate_id)
         if error:
             return error
         assert self.candidate is not None
         basic_checked=self.descriptor.verification_backend=='custom_hdl' and self.descriptor.verification_spec.get('backend')=='basic_only' and self.candidate.check_completed
-        if not self.candidate.lint_pass or not (self.candidate.sim_completed or basic_checked):
+        if not self.autonomous and (not self.candidate.lint_pass or not (self.candidate.sim_completed or basic_checked)):
             return {
                 "status": "candidate_not_acceptable",
                 "candidate_id": self.candidate.candidate_id,
@@ -897,9 +1078,14 @@ class CodexDebugSession:
             },
         )
         self.candidate = None
+        self._baseline_investigation_id = ''
+        self.state.active_investigation_id = ''
+        self.state.last_signal_trace = {}
         self.state.action_calls = self.accepted_actions
         self.accepted_sim = self.state.last_sim.model_copy(deep=True)
         self.accepted_sim_output = self.state.last_sim_output
+        self._accepted_verification = dict(self._current_verification)
+        self._baseline_dynamic_available = self.state.dynamic_evidence_available
         self._refresh_kg_after_accept()
         result = {
             "status": "accepted",
@@ -910,6 +1096,12 @@ class CodexDebugSession:
             "mismatch_count": self.state.last_sim.mismatch_count,
             "first_fail_time": self.state.last_sim.first_fail_time,
         }
+        if self.autonomous:
+            result.update(self._accepted_verification)
+            if not self._accepted_verification['metrics_available']:
+                result.update(is_pass=False, mismatch_count=None, first_fail_time=None)
+        if self.descriptor.diagnosis_policy == 'kg_guided':
+            result['investigation'] = self._ensure_investigation(parent_id=parent_investigation)
         self.last_validation = result
         self._write_status()
         return result
@@ -971,16 +1163,22 @@ class CodexDebugSession:
         self._restore_artifacts(self.baseline_artifact_root)
         self.accepted_manifest = self._manifest(self.merged_root, allow_symlinks=False)
         self.candidate = None
+        self.state.active_investigation_id = self._baseline_investigation_id
         self._restore_state_from_baseline_artifacts()
 
     def _restore_state_from_baseline_artifacts(self) -> None:
+        self._current_verification = dict(self._accepted_verification)
+        self.state.dynamic_evidence_available = getattr(self, '_baseline_dynamic_available', True)
         self.state.last_sim = self.accepted_sim.model_copy(deep=True)
         self.state.last_sim_output = self.accepted_sim_output
+        self.state.last_signal_trace = {}
+        self.state.last_divergence_summary = {}
         trace_path = self.debug_workdir / "trace_report.json"
         if trace_path.is_file():
             try:
                 report = json.loads(trace_path.read_text(encoding="utf-8"))
                 self.state.last_trace_summary = self.tools._trace_summary(report)  # noqa: SLF001
+                self.state.last_divergence_summary = report.get('first_divergence') or {}
             except Exception:
                 pass
 
@@ -993,6 +1191,13 @@ class CodexDebugSession:
                 stage="codex_debug_accept",
                 filter_to_planned_skeleton=False,
             )
+            projection_path = self.descriptor.kg.planning_projection_path
+            if projection_path and projection_path.is_file():
+                projection = json.loads(projection_path.read_text(encoding='utf-8'))
+                old_uid = str(projection.get('repo_uid') or '')
+                self.kg_service.upsert_planning_projection(
+                    [self._remap_projection_value(n, old_uid, self.kg_service.repo_uid) for n in projection.get('nodes', [])],
+                    [self._remap_projection_value(e, old_uid, self.kg_service.repo_uid) for e in projection.get('edges', [])])
         except Exception as exc:  # noqa: BLE001
             self.kg_error = f"{type(exc).__name__}: {exc}"
             self.logger.warning("Could not refresh Codex Debug KG: %s", self.kg_error)
@@ -1021,7 +1226,7 @@ class CodexDebugSession:
             latest_sim = self.state.last_sim
             if phase == "dirty_unvalidated":
                 latest_sim = self.accepted_sim
-            elif phase == "pending_validated" and self.candidate is not None and not self.candidate.sim_completed:
+            elif not self.autonomous and phase == "pending_validated" and self.candidate is not None and not self.candidate.sim_completed:
                 latest_sim = self.accepted_sim
             pending = None
             if self.candidate is not None:
@@ -1040,6 +1245,7 @@ class CodexDebugSession:
             payload = {
                 "status": "ok",
                 "phase": phase,
+                "diagnosis_policy": self.descriptor.diagnosis_policy,
                 "run_id": self.descriptor.run_id,
                 "codex_runtime": {
                     "session_id": self.descriptor.codex_session_id,
@@ -1068,11 +1274,33 @@ class CodexDebugSession:
                 },
                 "kg": {"available": self.kg_service is not None, "error": self.kg_error},
                 "last_validation": self._public_result(self.last_validation),
+                "investigation": self._investigation_summary(),
                 "next_actions": next_actions,
             }
+            if self.autonomous:
+                assessed = self._accepted_verification if phase == 'dirty_unvalidated' else self._current_verification
+                payload['latest'].update(assessed)
+                if not assessed['metrics_available']:
+                    payload['latest'].update(is_pass=False, mismatch_count=None, first_fail_time=None)
+                payload['budgets']['patch_attempts'] = self.validation_trials
+                if pending is not None:
+                    pending.update(self._current_verification)
             if count_read:
                 self._persist_status(payload)
             return payload
+
+    def _investigation_summary(self):
+        self._sync_trace_revision()
+        return self._public_result(self.tools._investigation_support().summary())
+
+    def _ensure_investigation(self, *, parent_id=""):
+        if self.descriptor.diagnosis_policy != 'kg_guided':
+            return self._investigation_summary()
+        self._sync_trace_revision()
+        summary = self.tools.ensure_signal_investigation(parent_id=parent_id)
+        if self._phase() == 'clean_accepted':
+            self._baseline_investigation_id = self.state.active_investigation_id
+        return self._public_result(summary)
 
     def _public_result(self, value: Any) -> Any:
         hidden_keys = {

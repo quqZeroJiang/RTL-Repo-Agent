@@ -432,6 +432,7 @@ class KnowledgeGraphEdgeType(enum.StrEnum):
 
     has = "HAS"  # Module -> Port/Signal/Param/Always/Assign/Generate
     connects = "CONNECTS"  # Instance -> (Signal|Port|Expr)
+    references = "REFERENCES"  # Expr -> symbols used by a connection expression
     calls = "CALLS"  # (Assign|AlwaysBlock) -> Func
 
     drives = "DRIVES"  # (Assign|AlwaysBlock) -> (Signal|Port)   (LHS-only)
@@ -481,6 +482,8 @@ class KnowledgeGraphEdge:
         if "uid" not in p and p.get("eid"):
             p["uid"] = p["eid"]
 
+        if self.type == KnowledgeGraphEdgeType.references:
+            return {**base, **p}
         match self.type:
             case KnowledgeGraphEdgeType.contains:
                 edge: Neo4jContainsEdge = {**base, **p}

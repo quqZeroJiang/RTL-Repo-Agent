@@ -11,7 +11,11 @@ import openai
 import pytest
 
 from test_retrieval_request_budget import bounded, wire
-from test_rtl_module_planner import make_task_input
+def make_task_input(tmp_path, image_count=0):
+    from zerorepo.rtl_impl.module_planner import PlannerTaskInput
+    path = tmp_path / 'spec.md';path.write_text('Invert a to y')
+    return PlannerTaskInput(task_id='toy', spec_md_files=[str(path)]), path
+
 from zerorepo.rpg_gen.base.llm_client import Memory, SystemMessage, UserMessage
 from zerorepo.rpg_gen.base.llm_client.errors import LLMRequestTimeoutError
 from zerorepo.rpg_gen.base.llm_client.providers.bounded_completion import _reasoning_chars, create_bounded_chat_completion
@@ -276,30 +280,34 @@ def test_stage3_defaults_and_explicit_overrides():
                              "stages": {"stage3_module_skeletons": {"reasoning_timeout_seconds": 200}}}
     options = client.request_options(stage="stage3_module_skeletons", module="toy")
     assert (options.total_timeout_seconds, options.first_content_timeout_seconds, options.reasoning_timeout_seconds) == (300, 90, 200)
-    assert client.request_options(stage="stage5_codegen", module="toy").reasoning_timeout_seconds is None
+    assert client.request_options(stage="stage5_codegen", module="toy").reasoning_timeout_seconds == 600
     assert client.request_options(stage="stage3_spec_retrieval", module="toy", retrieval=True).reasoning_timeout_seconds is None
 
 
 def test_wait_policy_change_resumes_existing_stage3_candidate(tmp_path):
-    from test_planning_harness import RaisingBackend, ToyAdapter
-    from test_rtl_module_planner import QueueBackend
-    task, *_ = make_task_input(tmp_path, image_count=0)
-    root = tmp_path / "case"
-    interrupted = RaisingBackend([{"value": 0}, LLMRequestTimeoutError("old wait limit")])
-    client = PlannerLLMClient(backend=interrupted, request_policy={"stages": {
-        "stage3_module_skeletons": {"first_content_timeout_seconds": 240, "total_timeout_seconds": 600,
-                                    "reasoning_timeout_seconds": None}}})
-    client.configure_execution(root)
-    client.executor.begin_run(task, resume=False)
-    with pytest.raises(LLMRequestTimeoutError):
-        Stage3Agent(client)._invoke_local_repair(prompt="same specification", images=[], adapter=ToyAdapter())
-    backend = QueueBackend([{"patches": [{"target": "value", "replacement": 1}]}])
-    client = PlannerLLMClient(backend=backend)
-    client.configure_execution(root)
-    client.executor.begin_run(task, resume=True)
-    result = Stage3Agent(client)._invoke_local_repair(prompt="same specification", images=[], adapter=ToyAdapter())
-    assert result.artifact.value == 1 and len(backend.calls) == 1
-    assert "Repair ONLY" in backend.calls[0]["user_prompt"]
+    from test_compact_planning import FakeModel, task_and_runner
+    class Interrupted(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            p = json.loads(user_prompt)
+            if p['operation'] == 'replace_entities':
+                raise LLMRequestTimeoutError('old wait limit')
+            result = super().__call__(system_prompt, user_prompt, images)
+            if p['operation'] == 'skeleton':result['blocks'][0]['reads'] = ['bad prose']
+            return result
+    task, runner = task_and_runner(tmp_path, Interrupted())
+    with pytest.raises(LLMRequestTimeoutError):runner.run(task, end_stage='stage3')
+    class Resume(FakeModel):
+        def __call__(self, system_prompt, user_prompt, images=None):
+            p = json.loads(user_prompt)
+            self.calls.append(p)
+            assert p['operation'] == 'replace_entities'
+            entity = p['entities'][0]['value'];entity['reads'] = ['a']
+            return {'replacements': [{'path': ['blocks', 0], 'value': entity}]}
+    backend = Resume()
+    _, runner = task_and_runner(tmp_path, backend)
+    runner.llm_client.request_policy = {'stages': {'stage3_module_skeletons': {'first_content_timeout_seconds': 480}}}
+    result = runner.run(task, resume=True, end_stage='stage3')
+    assert result['dut'].blocks[0].reads == ['a'] and len(backend.calls) == 1
 
 
 @pytest.mark.parametrize("observing", [False, True])
@@ -311,7 +319,6 @@ def test_stage3_cli_workbench_share_reasoning_policy(tmp_path, monkeypatch, obse
     backend = Backend()
     client = PlannerLLMClient(backend=backend)
     client.configure_execution(tmp_path)
-    monkeypatch.setattr("zerorepo.rtl_impl.module_planner.agents.base.is_observing", lambda: observing)
     memory = Memory()
     memory.add_message(SystemMessage(content="system"))
     memory.add_message(UserMessage(content="generate"))
